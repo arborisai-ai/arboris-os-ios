@@ -5,6 +5,7 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 concurrency:
   group: ci-ios-macos26-${{ github.ref }}
@@ -12,25 +13,23 @@ concurrency:
 
 jobs:
   ci-macos26:
+    name: Swift 6 Test + iOS Release Build & Unsigned IPA (macOS 26)
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Verify Swift 6 Toolchain & Run Tests (Zero Warnings)
-        run: |
-          set -euo pipefail
-          swift --version
-          swift test --enable-code-coverage -Xswiftc -warnings-as-errors
+      - name: Run Swift 6 Tests (Warnings as Errors)
+        run: swift test --enable-code-coverage -Xswiftc -warnings-as-errors
 
-      - name: Install XcodeGen & Generate Xcode Project
-        run: |
-          set -euo pipefail
-          brew install xcodegen
-          xcodegen generate
+      - name: Install XcodeGen
+        run: brew install xcodegen
 
-      - name: Build iOS App (Generic iOS Device, Release, Unsigned, Zero Warnings)
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build iOS App (Release, Unsigned)
         run: |
-          set -euo pipefail
           xcodebuild \
             -project ArborisAIOS.xcodeproj \
             -scheme ArborisApp \
@@ -44,7 +43,6 @@ jobs:
 
       - name: Package ArborisApp-unsigned.ipa
         run: |
-          set -euo pipefail
           APP_PATH="build_derived/Build/Products/Release-iphoneos/ArborisApp.app"
           test -d "$APP_PATH"
           rm -rf Payload ArborisApp-unsigned.ipa
