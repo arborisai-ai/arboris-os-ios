@@ -1,5 +1,6 @@
 #if canImport(Speech) && canImport(AVFoundation)
 import Foundation
+import os
 import Speech
 import AVFoundation
 
@@ -30,7 +31,9 @@ private final class SpeechAudioTapBridge: @unchecked Sendable {
 public final class VoiceIntentBridge: NSObject {
     public typealias TranscriptHandler = @MainActor (_ transcript: String, _ confidence: Float, _ isFinal: Bool) -> Void
 
-    private let audioEngine = AVAudioEngine()
+    private static let logger = Logger(subsystem: "ai.arboris.os", category: "VoiceIntentBridge")
+
+    private var audioEngine: AVAudioEngine?
     private let speechRecognizer: SFSpeechRecognizer?
     private let synthesizer = AVSpeechSynthesizer()
     private let tapBridge = SpeechAudioTapBridge()
@@ -38,6 +41,7 @@ public final class VoiceIntentBridge: NSObject {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var isListening: Bool = false
+    private var hasInstalledTap: Bool = false
 
     public var onTranscript: TranscriptHandler?
 
@@ -46,24 +50,58 @@ public final class VoiceIntentBridge: NSObject {
         super.init()
     }
 
-    /// Solicita autorização de reconhecimento de fala e inicia a escuta contínua se autorizado.
+    /// Solicita autorização de fala e microfone de forma assíncrona e inicia a escuta apenas se ambas forem concedidas.
     public func requestAuthorizationAndStart() {
-        SFSpeechRecognizer.requestAuthorization { [weak self] status in
-            let isAuthorized = (status == .authorized)
-            Task { @MainActor [weak self] in
-                guard let self, isAuthorized else { return }
-                self.startListening()
+        Task { @MainActor [weak self] in
+            await self?.requestAuthorizationAndStartAsync()
+        }
+    }
+
+    /// Fluxo assíncrono seguro de permissões TCC (Fala + Microfone) antes de tocar em `AVAudioEngine`.
+    public func requestAuthorizationAndStartAsync() async {
+        var speechStatus = SFSpeechRecognizer.authorizationStatus()
+        if speechStatus == .notDetermined {
+            speechStatus = await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { status in
+                    continuation.resume(returning: status)
+                }
             }
         }
+        guard speechStatus == .authorized else {
+            Self.logger.notice("Reconhecimento de fala não autorizado (status=\(String(describing: speechStatus), privacy: .public)). Voz desativada.")
+            return
+        }
+
+        #if os(iOS)
+        var recordPermission = AVAudioApplication.shared.recordPermission
+        if recordPermission == .undetermined {
+            let granted = await AVAudioApplication.requestRecordPermission()
+            recordPermission = granted ? .granted : .denied
+        }
+        guard recordPermission == .granted else {
+            Self.logger.notice("Microfone não autorizado (permissão=\(String(describing: recordPermission), privacy: .public)). AVAudioEngine não será iniciado.")
+            return
+        }
+        #endif
+
+        startListening()
     }
 
     /// Inicia captura contínua de áudio em `pt-BR` priorizando reconhecimento on-device.
     public func startListening() {
         guard !isListening,
+              SFSpeechRecognizer.authorizationStatus() == .authorized,
               let recognizer = speechRecognizer,
               recognizer.isAvailable else {
             return
         }
+
+        #if os(iOS)
+        guard AVAudioApplication.shared.recordPermission == .granted else {
+            Self.logger.notice("startListening abortado: permissão de microfone ausente.")
+            return
+        }
+        #endif
 
         stopListening()
 
@@ -77,9 +115,23 @@ public final class VoiceIntentBridge: NSObject {
             )
             try session.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {
+            Self.logger.error("Falha ao configurar AVAudioSession: \(error.localizedDescription, privacy: .public)")
             return
         }
         #endif
+
+        let engine = audioEngine ?? AVAudioEngine()
+        audioEngine = engine
+
+        let inputNode = engine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        guard format.channelCount > 0,
+              format.sampleRate > 0,
+              format.sampleRate.isFinite else {
+            Self.logger.warning("Formato de áudio inválido no inputNode (channels=\(format.channelCount), sampleRate=\(format.sampleRate)). Tap não instalado.")
+            stopListening()
+            return
+        }
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
@@ -89,23 +141,21 @@ public final class VoiceIntentBridge: NSObject {
         self.recognitionRequest = request
         tapBridge.attach(request)
 
-        let inputNode = audioEngine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
-        guard format.channelCount > 0 else {
-            stopListening()
-            return
-        }
-
         let bridge = tapBridge
-        inputNode.removeTap(onBus: 0)
+        if hasInstalledTap {
+            inputNode.removeTap(onBus: 0)
+            hasInstalledTap = false
+        }
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             bridge.append(buffer)
         }
+        hasInstalledTap = true
 
-        audioEngine.prepare()
+        engine.prepare()
         do {
-            try audioEngine.start()
+            try engine.start()
         } catch {
+            Self.logger.error("Falha ao iniciar AVAudioEngine: \(error.localizedDescription, privacy: .public)")
             stopListening()
             return
         }
@@ -135,10 +185,17 @@ public final class VoiceIntentBridge: NSObject {
 
     /// Encerra a captura de voz e libera o tap de áudio com segurança.
     public func stopListening() {
-        if audioEngine.isRunning {
-            audioEngine.stop()
+        if let engine = audioEngine {
+            if engine.isRunning {
+                engine.stop()
+            }
+            if hasInstalledTap {
+                engine.inputNode.removeTap(onBus: 0)
+                hasInstalledTap = false
+            }
+        } else {
+            hasInstalledTap = false
         }
-        audioEngine.inputNode.removeTap(onBus: 0)
         tapBridge.attach(nil)
         recognitionRequest?.endAudio()
         recognitionRequest = nil

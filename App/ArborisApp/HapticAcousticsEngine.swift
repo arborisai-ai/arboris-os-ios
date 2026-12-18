@@ -23,9 +23,7 @@ public final class HapticAcousticsEngine {
     #endif
     private var isEngineRunning: Bool = false
 
-    public init() {
-        prepareEngineIfSupported()
-    }
+    public init() {}
 
     /// Prepara o motor `CHHapticEngine` caso o hardware iOS ofereça suporte a háptica avançada.
     public func prepareEngineIfSupported() {
@@ -85,7 +83,11 @@ public final class HapticAcousticsEngine {
             return
         }
         if !isEngineRunning {
-            restartEngine()
+            if engine == nil {
+                prepareEngineIfSupported()
+            } else {
+                restartEngine()
+            }
         }
         guard let engine else { return }
 

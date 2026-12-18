@@ -37,9 +37,13 @@ private struct Viewport3DMetalHost: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> MTKView {
-        let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+        let device = MTLCreateSystemDefaultDevice()
+        let view = MTKView(frame: .zero, device: device)
+        view.backgroundColor = .black
         view.isMultipleTouchEnabled = true
-        orchestrator.attach(to: view)
+        if device != nil {
+            orchestrator.attach(to: view)
+        }
 
         let doubleTap = UITapGestureRecognizer(
             target: context.coordinator,

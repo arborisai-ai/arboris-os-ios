@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 #if canImport(Metal)
 import Metal
 #endif
@@ -10,22 +15,23 @@ public enum MetalArenaError: Error, Equatable, Sendable {
     case overflow(requested: Int, available: Int)
 }
 
-/// Arena linear pré-alocada em memória contígua alinhada a 64 bytes (e múltiplos de página para Metal),
+/// Arena linear pré-alocada em memória contígua alinhada a 64 bytes (e múltiplos de página de 16 KB para Metal/Apple Silicon),
 /// garantindo **Heap Zero (0.00 B/frame)** após a inicialização e reset O(1) por frame.
 public final class MetalArenaAllocator: @unchecked Sendable {
     public static let cacheLineAlignment: Int = 64
-    private static let backingAlignment: Int = 4096
+    private static let backingAlignment: Int = 16_384
 
-    private let buffer: UnsafeMutableRawBufferPointer
+    private let rawBaseAddress: UnsafeMutableRawPointer
+    private let allocatedBytes: Int
     private let lock = NSLock()
     private var currentOffset: Int = 0
 
-    /// Capacidade total pré-alocada em bytes (arredondada para múltiplo de 64 B).
+    /// Capacidade lógica total pré-alocada em bytes (arredondada para múltiplo de 64 B).
     public let capacityBytes: Int
 
-    /// Endereço base fixo da arena (imutável durante todo o ciclo de vida).
+    /// Endereço base fixo da arena (imutável durante todo o ciclo de vida, alinhado a página Apple Silicon).
     public var baseAddress: UnsafeMutableRawPointer {
-        buffer.baseAddress!
+        rawBaseAddress
     }
 
     /// Bytes atualmente consumidos no frame corrente.
@@ -42,23 +48,68 @@ public final class MetalArenaAllocator: @unchecked Sendable {
         return capacityBytes - currentOffset
     }
 
-    /// Inicializa a arena pré-alocando um único bloco alinhado a 4096 B (múltiplo de 64 B).
+    private static func systemPageSize() -> Int {
+        #if canImport(Darwin) || canImport(Glibc)
+        return max(Int(getpagesize()), backingAlignment)
+        #else
+        return backingAlignment
+        #endif
+    }
+
+    /// Inicializa a arena pré-alocando um único bloco alinhado à página do sistema (mínimo 16 KB).
     public init(capacityBytes: Int) throws {
         guard capacityBytes > 0 else {
             throw MetalArenaError.invalidCapacity(capacityBytes)
         }
-        let alignedCapacity = (capacityBytes + Self.cacheLineAlignment - 1) & ~(Self.cacheLineAlignment - 1)
+        let pageSize = Self.systemPageSize()
+        let (capPlusAlign, capOverflow) = capacityBytes.addingReportingOverflow(Self.cacheLineAlignment - 1)
+        guard !capOverflow else {
+            throw MetalArenaError.invalidCapacity(capacityBytes)
+        }
+        let alignedCapacity = capPlusAlign & ~(Self.cacheLineAlignment - 1)
+
+        let (backPlusAlign, backOverflow) = alignedCapacity.addingReportingOverflow(pageSize - 1)
+        guard !backOverflow else {
+            throw MetalArenaError.invalidCapacity(capacityBytes)
+        }
+        let backingBytes = max(pageSize, backPlusAlign & ~(pageSize - 1))
+
         let rawPtr = UnsafeMutableRawPointer.allocate(
-            byteCount: alignedCapacity,
-            alignment: Self.backingAlignment
+            byteCount: backingBytes,
+            alignment: pageSize
         )
-        rawPtr.initializeMemory(as: UInt8.self, repeating: 0, count: alignedCapacity)
-        self.buffer = UnsafeMutableRawBufferPointer(start: rawPtr, count: alignedCapacity)
+        rawPtr.initializeMemory(as: UInt8.self, repeating: 0, count: backingBytes)
+        self.rawBaseAddress = rawPtr
+        self.allocatedBytes = backingBytes
         self.capacityBytes = alignedCapacity
     }
 
+    private init(safeCapacityBytes: Int) {
+        let clamped = max(64, safeCapacityBytes)
+        let pageSize = Self.systemPageSize()
+        let alignedCapacity = (clamped + Self.cacheLineAlignment - 1) & ~(Self.cacheLineAlignment - 1)
+        let backingBytes = max(pageSize, (alignedCapacity + pageSize - 1) & ~(pageSize - 1))
+        let rawPtr = UnsafeMutableRawPointer.allocate(
+            byteCount: backingBytes,
+            alignment: pageSize
+        )
+        rawPtr.initializeMemory(as: UInt8.self, repeating: 0, count: backingBytes)
+        self.rawBaseAddress = rawPtr
+        self.allocatedBytes = backingBytes
+        self.capacityBytes = alignedCapacity
+    }
+
+    /// Construtor não-lançável seguro para inicialização de boot (sem `try!`).
+    public static func makeSafeDefault(
+        preferredBytes: Int,
+        fallbackBytes: Int = 65_536
+    ) -> MetalArenaAllocator {
+        let target = preferredBytes > 0 ? preferredBytes : max(64, fallbackBytes)
+        return MetalArenaAllocator(safeCapacityBytes: target)
+    }
+
     deinit {
-        buffer.baseAddress?.deallocate()
+        rawBaseAddress.deallocate()
     }
 
     /// Aloca um bloco contíguo dentro da arena com alinhamento obrigatório (padrão 64 B).
@@ -88,7 +139,7 @@ public final class MetalArenaAllocator: @unchecked Sendable {
         }
 
         currentOffset = nextOffset
-        return buffer.baseAddress!.advanced(by: alignedOffset)
+        return rawBaseAddress.advanced(by: alignedOffset)
     }
 
     /// Aloca um buffer tipado alinhado a pelo menos 64 B dentro da arena sem realocação de heap.
@@ -118,16 +169,20 @@ public final class MetalArenaAllocator: @unchecked Sendable {
     }
 
     #if canImport(Metal)
-    /// Expõe a memória pré-alocada da arena como `MTLBuffer` Zero-Copy (page-aligned) na GPU Apple Silicon.
+    /// Expõe a memória pré-alocada da arena como `MTLBuffer` Zero-Copy (alinhado a página de 16 KB) na GPU Apple Silicon.
     public func makeMetalBufferNoCopy(
         device: any MTLDevice,
         options: MTLResourceOptions = .storageModeShared
     ) -> (any MTLBuffer)? {
-        let pageAlignedLength = capacityBytes & ~4095
-        guard pageAlignedLength > 0 else { return nil }
+        let pageSize = Self.systemPageSize()
+        guard Int(bitPattern: rawBaseAddress) % pageSize == 0,
+              allocatedBytes >= pageSize,
+              allocatedBytes % pageSize == 0 else {
+            return nil
+        }
         return device.makeBuffer(
-            bytesNoCopy: baseAddress,
-            length: pageAlignedLength,
+            bytesNoCopy: rawBaseAddress,
+            length: allocatedBytes,
             options: options,
             deallocator: nil
         )

@@ -18,6 +18,7 @@ targets:
       - path: App/ArborisApp
         excludes:
           - Info.plist
+      - path: Sources/MetalEngine/Shaders
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ai.arboris.os

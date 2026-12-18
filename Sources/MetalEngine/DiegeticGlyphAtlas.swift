@@ -98,7 +98,7 @@ public enum DiegeticGlyphAtlas: Sendable {
         if let entry = table[ascii] {
             return entry
         }
-        return table[" "]!
+        return table[" "] ?? (0, 0)
     }
 
     /// Retorna somente a máscara de bits 5×7 (`UInt64`) para o caractere informado.
@@ -276,7 +276,10 @@ public enum DiegeticTextPacker: Sendable {
             }
         }
 
-        let offset = Int(bitPattern: dst.baseAddress!) - Int(bitPattern: arena.baseAddress)
+        guard let dstBase = dst.baseAddress else {
+            return nil
+        }
+        let offset = Int(bitPattern: dstBase) - Int(bitPattern: arena.baseAddress)
         return (dst, offset)
     }
 }

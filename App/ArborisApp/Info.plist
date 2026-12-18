@@ -26,6 +26,8 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>O Arboris AI OS utiliza a câmera e o sensor LiDAR para reconstrução espacial 3D métrica em Truthmode no formato .GSDX v10-OMNI.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>O Arboris AI OS utiliza a rede local para descoberta e sincronização segura de serviços MCP e estações de trabalho na mesma rede.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>O Arboris AI OS utiliza sua localização geográfica para ancorar coordenadas WGS-84 e calibrar a Bússola Celestial J2000.</string>
 	<key>NSMicrophoneUsageDescription</key>

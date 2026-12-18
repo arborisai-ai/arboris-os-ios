@@ -1,5 +1,6 @@
 #if canImport(MetalKit) && canImport(ARKit)
 import Foundation
+import os
 import GSDXOmni
 import GSDXOmniC
 import MetalEngine
@@ -84,6 +85,7 @@ struct DiegeticTextUniformsGPU {
 /// (incluindo painéis `CB-01..CB-06`, âncoras do `SecondBrainStore` e texto 3D diegético) e 0% HUD 2D.
 @MainActor
 public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
+    private static let logger = Logger(subsystem: "ai.arboris.os", category: "MetalLiveRenderer")
     private static let maxRenderedSplats: Int = 4096
 
     // Shader MSL Clean-Room para passthrough full-screen YCbCr (ARFrame.capturedImage)
@@ -128,7 +130,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
     }
     """
 
-    private unowned let orchestrator: SpatialSessionOrchestrator
+    private weak var orchestrator: SpatialSessionOrchestrator?
     private let device: any MTLDevice
     private let commandQueue: any MTLCommandQueue
     private var textureCache: CVMetalTextureCache?
@@ -170,6 +172,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
         mtkView.device = device
         mtkView.preferredFramesPerSecond = SpatialSessionOrchestrator.targetGenlockFPS
         mtkView.colorPixelFormat = .bgra8Unorm
+        mtkView.depthStencilPixelFormat = .invalid
         mtkView.framebufferOnly = true
         mtkView.clearColor = MTLClearColor(red: 0.02, green: 0.04, blue: 0.07, alpha: 1.0)
         mtkView.delegate = self
@@ -194,7 +197,10 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             options: .storageModeShared
         )
 
-        compilePipelines(pixelFormat: mtkView.colorPixelFormat)
+        compilePipelines(
+            pixelFormat: mtkView.colorPixelFormat,
+            depthStencilPixelFormat: mtkView.depthStencilPixelFormat
+        )
     }
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
@@ -203,6 +209,9 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
     }
 
     public func draw(in view: MTKView) {
+        guard let orchestrator else { return }
+        guard view.drawableSize.width > 0, view.drawableSize.height > 0 else { return }
+
         // 1. Heap Zero (0.00 B/frame): reset O(1) da arena linear no início do frame 120 Hz
         orchestrator.arena.resetFrame()
 
@@ -235,11 +244,14 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             let camCol3 = frame.camera.transform.columns.3
             cameraWorldPos = SIMD3<Float>(camCol3.x, camCol3.y, camCol3.z)
 
-            let invVP = SpatialMatrix4x4(simd_inverse(viewProj))
-            orchestrator.updateLiveCameraFrame(
-                inverseViewProjection: invVP,
-                cameraWorldPosition: cameraWorldPos
-            )
+            let det = simd_determinant(viewProj)
+            if det.isFinite && abs(det) > 1e-8 {
+                let invVP = SpatialMatrix4x4(simd_inverse(viewProj))
+                orchestrator.updateLiveCameraFrame(
+                    inverseViewProjection: invVP,
+                    cameraWorldPosition: cameraWorldPos
+                )
+            }
 
             if let extracted = try? orchestrator.lidarPipeline.extractSamples(from: frame, stride: 12),
                !extracted.samples.isEmpty {
@@ -323,6 +335,11 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
            let splatBuf = arenaMetalBuffer,
            let visibleBuf = projectedSplatBuffer,
            let counterBuf = drawCounterBuffer,
+           Self.isRangeValid(
+               splatBuf,
+               offset: splatByteOffset,
+               length: Int(frameSplatCount) * MemoryLayout<GsdxSplat24B>.stride
+           ),
            let computeEncoder = commandBuffer.makeComputeCommandEncoder() {
             var splatUniforms = SplatFrameUniformsGPU(
                 viewProj: viewProj,
@@ -394,7 +411,14 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
                 activeAnchorCount: UInt32(packedAnchors?.count ?? 0)
             )
 
-            if let anchors = packedAnchors, anchors.count > 0, let anchorPipe = anchorRenderPipeline {
+            if let anchors = packedAnchors,
+               anchors.count > 0,
+               let anchorPipe = anchorRenderPipeline,
+               Self.isRangeValid(
+                   arenaBuf,
+                   offset: anchors.byteOffset,
+                   length: anchors.count * MemoryLayout<BrainAnchorGPU>.stride
+               ) {
                 encoder.setRenderPipelineState(anchorPipe)
                 encoder.setVertexBuffer(arenaBuf, offset: anchors.byteOffset, index: 0)
                 encoder.setVertexBytes(&sceneUniforms, length: MemoryLayout<PlatenSceneUniformsGPU>.stride, index: 1)
@@ -407,7 +431,14 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
                 )
             }
 
-            if let platens = packedPlatens, platens.count > 0, let platenPipe = platenRenderPipeline {
+            if let platens = packedPlatens,
+               platens.count > 0,
+               let platenPipe = platenRenderPipeline,
+               Self.isRangeValid(
+                   arenaBuf,
+                   offset: platens.byteOffset,
+                   length: platens.count * MemoryLayout<PlatenRenderInstanceGPU>.stride
+               ) {
                 encoder.setRenderPipelineState(platenPipe)
                 encoder.setVertexBuffer(arenaBuf, offset: platens.byteOffset, index: 0)
                 encoder.setVertexBytes(&sceneUniforms, length: MemoryLayout<PlatenSceneUniformsGPU>.stride, index: 1)
@@ -421,7 +452,14 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             }
 
             // 4d. Texto & Medidas 3D Diegéticas (DiegeticText3D.metal — 0 glifos em ST0/ST4)
-            if let glyphs = packedGlyphs, glyphs.count > 0, let textPipe = diegeticTextPipeline {
+            if let glyphs = packedGlyphs,
+               glyphs.count > 0,
+               let textPipe = diegeticTextPipeline,
+               Self.isRangeValid(
+                   arenaBuf,
+                   offset: glyphs.byteOffset,
+                   length: glyphs.count * MemoryLayout<DiegeticGlyphInstanceGPU>.stride
+               ) {
                 var textUniforms = DiegeticTextUniformsGPU(
                     viewProj: viewProj,
                     viewportSize: viewportSize,
@@ -480,83 +518,120 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
         }
     }
 
+    private static func isRangeValid(_ buffer: any MTLBuffer, offset: Int, length: Int) -> Bool {
+        offset >= 0 && length >= 0 && offset <= buffer.length && length <= buffer.length - offset
+    }
+
     // MARK: - Compilação dos 6 shaders do MetalShaderCatalog + Passthrough YCbCr
 
-    private func compilePipelines(pixelFormat: MTLPixelFormat) {
+    private func compilePipelines(
+        pixelFormat: MTLPixelFormat,
+        depthStencilPixelFormat: MTLPixelFormat
+    ) {
         // 0. Passthrough YCbCr
-        if let camLib = try? device.makeLibrary(source: Self.cameraPassthroughMSL, options: nil),
-           let vFn = camLib.makeFunction(name: "arboris_camera_passthrough_vertex"),
-           let fFn = camLib.makeFunction(name: "arboris_camera_passthrough_fragment") {
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = vFn
-            desc.fragmentFunction = fFn
-            desc.colorAttachments[0].pixelFormat = pixelFormat
-            cameraPipeline = try? device.makeRenderPipelineState(descriptor: desc)
+        do {
+            let camLib = try device.makeLibrary(source: Self.cameraPassthroughMSL, options: nil)
+            if let vFn = camLib.makeFunction(name: "arboris_camera_passthrough_vertex"),
+               let fFn = camLib.makeFunction(name: "arboris_camera_passthrough_fragment") {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vFn
+                desc.fragmentFunction = fFn
+                desc.colorAttachments[0].pixelFormat = pixelFormat
+                desc.depthAttachmentPixelFormat = depthStencilPixelFormat
+                cameraPipeline = try device.makeRenderPipelineState(descriptor: desc)
+            }
+        } catch {
+            Self.logger.error("Falha ao compilar cameraPipeline: \(error.localizedDescription, privacy: .public)")
         }
 
         // 1. Splat2D3D4D.metal
-        if let splatLib = try? MetalShaderCatalog.makeLibrary(
-            device: device,
-            named: MetalShaderCatalog.splat2D3D4DName
-        ) {
+        do {
+            let splatLib = try MetalShaderCatalog.loadLibrary(
+                device: device,
+                named: MetalShaderCatalog.splat2D3D4DName,
+                expectedFunction: "gsdx_splat_cull_and_project"
+            )
             if let cullFn = splatLib.makeFunction(name: "gsdx_splat_cull_and_project") {
-                splatCullPipeline = try? device.makeComputePipelineState(function: cullFn)
+                splatCullPipeline = try device.makeComputePipelineState(function: cullFn)
             }
             if let vFn = splatLib.makeFunction(name: "gsdx_splat_vertex"),
                let fFn = splatLib.makeFunction(name: "gsdx_splat_fragment") {
                 splatRenderPipeline = makeAlphaBlendedPipeline(
                     vertex: vFn,
                     fragment: fFn,
-                    pixelFormat: pixelFormat
+                    pixelFormat: pixelFormat,
+                    depthStencilPixelFormat: depthStencilPixelFormat
                 )
             }
+        } catch {
+            Self.logger.error("Falha ao carregar Splat2D3D4D: \(error.localizedDescription, privacy: .public)")
         }
 
         // 2. MotherDropSDF.metal
-        if let dropLib = try? MetalShaderCatalog.makeLibrary(
-            device: device,
-            named: MetalShaderCatalog.motherDropSDFName
-        ),
-           let vFn = dropLib.makeFunction(name: "mother_drop_vertex"),
-           let fFn = dropLib.makeFunction(name: "mother_drop_sdf_fragment") {
-            motherDropPipeline = makeAlphaBlendedPipeline(
-                vertex: vFn,
-                fragment: fFn,
-                pixelFormat: pixelFormat
+        do {
+            let dropLib = try MetalShaderCatalog.loadLibrary(
+                device: device,
+                named: MetalShaderCatalog.motherDropSDFName,
+                expectedFunction: "mother_drop_sdf_fragment"
             )
+            if let vFn = dropLib.makeFunction(name: "mother_drop_vertex"),
+               let fFn = dropLib.makeFunction(name: "mother_drop_sdf_fragment") {
+                motherDropPipeline = makeAlphaBlendedPipeline(
+                    vertex: vFn,
+                    fragment: fFn,
+                    pixelFormat: pixelFormat,
+                    depthStencilPixelFormat: depthStencilPixelFormat
+                )
+            }
+        } catch {
+            Self.logger.error("Falha ao carregar MotherDropSDF: \(error.localizedDescription, privacy: .public)")
         }
 
         // 3. UniversalLensMRT.metal
-        universalLensMRTLibrary = try? MetalShaderCatalog.makeLibrary(
-            device: device,
-            named: MetalShaderCatalog.universalLensMRTName
-        )
+        do {
+            universalLensMRTLibrary = try MetalShaderCatalog.loadLibrary(
+                device: device,
+                named: MetalShaderCatalog.universalLensMRTName,
+                expectedFunction: "universal_lens_mrt_fragment"
+            )
+        } catch {
+            Self.logger.error("Falha ao carregar UniversalLensMRT: \(error.localizedDescription, privacy: .public)")
+        }
 
         // 4. PowersOfTenZoom.metal
-        if let zoomLib = try? MetalShaderCatalog.makeLibrary(
-            device: device,
-            named: MetalShaderCatalog.powersOfTenZoomName
-        ),
-           let vFn = zoomLib.makeFunction(name: "powers_of_ten_vertex"),
-           let fFn = zoomLib.makeFunction(name: "powers_of_ten_fragment") {
-            powersOfTenPipeline = makeAlphaBlendedPipeline(
-                vertex: vFn,
-                fragment: fFn,
-                pixelFormat: pixelFormat
+        do {
+            let zoomLib = try MetalShaderCatalog.loadLibrary(
+                device: device,
+                named: MetalShaderCatalog.powersOfTenZoomName,
+                expectedFunction: "powers_of_ten_fragment"
             )
+            if let vFn = zoomLib.makeFunction(name: "powers_of_ten_vertex"),
+               let fFn = zoomLib.makeFunction(name: "powers_of_ten_fragment") {
+                powersOfTenPipeline = makeAlphaBlendedPipeline(
+                    vertex: vFn,
+                    fragment: fFn,
+                    pixelFormat: pixelFormat,
+                    depthStencilPixelFormat: depthStencilPixelFormat
+                )
+            }
+        } catch {
+            Self.logger.error("Falha ao carregar PowersOfTenZoom: \(error.localizedDescription, privacy: .public)")
         }
 
         // 5. MagneticPlatensAndAnchors.metal
-        if let platenLib = try? MetalShaderCatalog.makeLibrary(
-            device: device,
-            named: MetalShaderCatalog.magneticPlatensAndAnchorsName
-        ) {
+        do {
+            let platenLib = try MetalShaderCatalog.loadLibrary(
+                device: device,
+                named: MetalShaderCatalog.magneticPlatensAndAnchorsName,
+                expectedFunction: "magnetic_platen_fragment"
+            )
             if let pv = platenLib.makeFunction(name: "magnetic_platen_vertex"),
                let pf = platenLib.makeFunction(name: "magnetic_platen_fragment") {
                 platenRenderPipeline = makeAlphaBlendedPipeline(
                     vertex: pv,
                     fragment: pf,
-                    pixelFormat: pixelFormat
+                    pixelFormat: pixelFormat,
+                    depthStencilPixelFormat: depthStencilPixelFormat
                 )
             }
             if let av = platenLib.makeFunction(name: "brain_anchor_vertex"),
@@ -564,41 +639,57 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
                 anchorRenderPipeline = makeAlphaBlendedPipeline(
                     vertex: av,
                     fragment: af,
-                    pixelFormat: pixelFormat
+                    pixelFormat: pixelFormat,
+                    depthStencilPixelFormat: depthStencilPixelFormat
                 )
             }
+        } catch {
+            Self.logger.error("Falha ao carregar MagneticPlatensAndAnchors: \(error.localizedDescription, privacy: .public)")
         }
 
         // 6. DiegeticText3D.metal (Glifos procedurais 5×7 — 0% CoreText/UIKit)
-        if let textLib = try? MetalShaderCatalog.makeLibrary(
-            device: device,
-            named: MetalShaderCatalog.diegeticText3DName
-        ),
-           let tv = textLib.makeFunction(name: "diegetic_text_vertex"),
-           let tf = textLib.makeFunction(name: "diegetic_text_fragment") {
-            diegeticTextPipeline = makeAlphaBlendedPipeline(
-                vertex: tv,
-                fragment: tf,
-                pixelFormat: pixelFormat
+        do {
+            let textLib = try MetalShaderCatalog.loadLibrary(
+                device: device,
+                named: MetalShaderCatalog.diegeticText3DName,
+                expectedFunction: "diegetic_text_fragment"
             )
+            if let tv = textLib.makeFunction(name: "diegetic_text_vertex"),
+               let tf = textLib.makeFunction(name: "diegetic_text_fragment") {
+                diegeticTextPipeline = makeAlphaBlendedPipeline(
+                    vertex: tv,
+                    fragment: tf,
+                    pixelFormat: pixelFormat,
+                    depthStencilPixelFormat: depthStencilPixelFormat
+                )
+            }
+        } catch {
+            Self.logger.error("Falha ao carregar DiegeticText3D: \(error.localizedDescription, privacy: .public)")
         }
     }
 
     private func makeAlphaBlendedPipeline(
         vertex: any MTLFunction,
         fragment: any MTLFunction,
-        pixelFormat: MTLPixelFormat
+        pixelFormat: MTLPixelFormat,
+        depthStencilPixelFormat: MTLPixelFormat
     ) -> (any MTLRenderPipelineState)? {
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction = vertex
         desc.fragmentFunction = fragment
         desc.colorAttachments[0].pixelFormat = pixelFormat
+        desc.depthAttachmentPixelFormat = depthStencilPixelFormat
         desc.colorAttachments[0].isBlendingEnabled = true
         desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
         desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
         desc.colorAttachments[0].sourceAlphaBlendFactor = .one
         desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        return try? device.makeRenderPipelineState(descriptor: desc)
+        do {
+            return try device.makeRenderPipelineState(descriptor: desc)
+        } catch {
+            Self.logger.error("Falha ao criar MTLRenderPipelineState: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
     }
 
     private func makeYCbCrTextures(from pixelBuffer: CVPixelBuffer) -> (any MTLTexture, any MTLTexture)? {

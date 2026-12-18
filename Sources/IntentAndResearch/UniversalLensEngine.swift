@@ -147,7 +147,7 @@ public struct UniversalLensEngine: Sendable, Equatable {
             if idx == sortedCaps.count - 1 {
                 normalized[cap] = max(0.0, 1.0 - runningSum)
             } else {
-                let w = Float(Double(positiveWeights[cap]!) / total)
+                let w = Float(Double(positiveWeights[cap] ?? 0) / total)
                 normalized[cap] = w
                 runningSum += w
             }

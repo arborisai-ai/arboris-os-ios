@@ -145,6 +145,15 @@ public final class SecondBrainStore: @unchecked Sendable {
         }
     }
 
+    private init(inMemoryOnly: Void) {
+        self.storageURL = nil
+    }
+
+    /// Instância em memória garantida sem I/O de disco (fallback não-lançável para boot seguro).
+    public static func inMemory() -> SecondBrainStore {
+        SecondBrainStore(inMemoryOnly: ())
+    }
+
     /// Carrega um índice Second Brain já persistido em disco.
     public static func load(from url: URL) throws -> SecondBrainStore {
         try SecondBrainStore(storageURL: url)

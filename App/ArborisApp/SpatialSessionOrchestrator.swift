@@ -1,4 +1,5 @@
 import Foundation
+import os
 import GSDXOmni
 import GSDXOmniC
 import MetalEngine
@@ -7,6 +8,12 @@ import IntentAndResearch
 import Monetization
 #if canImport(ARKit)
 import ARKit
+#endif
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
+#if canImport(CoreLocation)
+import CoreLocation
 #endif
 #if canImport(Metal)
 import Metal
@@ -42,8 +49,10 @@ public struct MotherDropGPUUniforms {
 /// Second Brain, Pesquisa MCP ao vivo, CloudSync Fase 1, StoreKitGate 3D, Voz Full-Duplex e Exportação `.GSDX`.
 @MainActor
 public final class SpatialSessionOrchestrator: NSObject {
+    nonisolated private static let logger = Logger(subsystem: "ai.arboris.os", category: "SpatialSessionOrchestrator")
     public static let targetGenlockFPS: Int = 120
     private static let defaultArenaCapacityBytes: Int = 8 * 1024 * 1024 // 8 MB Heap Zero
+    private var isSessionActive: Bool = false
 
     // Núcleo de silício & dados
     public let arena: MetalArenaAllocator
@@ -84,6 +93,10 @@ public final class SpatialSessionOrchestrator: NSObject {
     public let arSession = ARSession()
     #endif
 
+    #if canImport(CoreLocation)
+    private let locationManager = CLLocationManager()
+    #endif
+
     #if canImport(MetalKit) && canImport(ARKit)
     public private(set) var liveRenderer: MetalLiveRenderer?
     #endif
@@ -101,8 +114,7 @@ public final class SpatialSessionOrchestrator: NSObject {
     #endif
 
     public override init() {
-        self.arena = (try? MetalArenaAllocator(capacityBytes: Self.defaultArenaCapacityBytes))
-            ?? (try! MetalArenaAllocator(capacityBytes: 65_536))
+        self.arena = MetalArenaAllocator.makeSafeDefault(preferredBytes: Self.defaultArenaCapacityBytes)
         self.lidarPipeline = LiDARFusionPipeline()
         self.bomExporter = GSDXBOMExporter()
         self.motherDropController = MotherDropController(handedness: .center, truthmodeU95Mm: 0.5)
@@ -116,7 +128,7 @@ public final class SpatialSessionOrchestrator: NSObject {
         let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let indexURL = docsDir.appendingPathComponent("arboris_second_brain.json")
-        self.secondBrain = (try? SecondBrainStore(storageURL: indexURL)) ?? (try! SecondBrainStore())
+        self.secondBrain = (try? SecondBrainStore(storageURL: indexURL)) ?? SecondBrainStore.inMemory()
         self.liveMCPClient = LiveMCPResearchClient(
             secondBrain: self.secondBrain,
             transport: URLSessionHTTPTransport(),
@@ -144,25 +156,37 @@ public final class SpatialSessionOrchestrator: NSObject {
         wireVoiceBridge()
     }
 
-    /// Inicia ARKit LiDAR, sincroniza StoreKit 2 e ativa captura de Voz Full-Duplex.
+    /// Inicia ARKit LiDAR, sincroniza StoreKit 2 e ativa captura de Voz Full-Duplex com permissões assíncronas sequenciais.
     public func startSession() {
-        #if canImport(ARKit)
-        arSession.delegate = self
-        if ARWorldTrackingConfiguration.isSupported {
-            let configuration = ARWorldTrackingConfiguration()
-            configuration.worldAlignment = .gravityAndHeading
-            if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
-                configuration.frameSemantics.insert(.smoothedSceneDepth)
-            } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
-                configuration.frameSemantics.insert(.sceneDepth)
-            }
-            arSession.run(configuration)
-        }
-        #endif
+        guard !isSessionActive else { return }
+        isSessionActive = true
 
-        #if canImport(Speech) && canImport(AVFoundation)
-        voiceBridge.requestAuthorizationAndStart()
-        #endif
+        haptics.prepareEngineIfSupported()
+
+        Task { @MainActor [weak self] in
+            guard let self, self.isSessionActive else { return }
+
+            #if canImport(ARKit) && canImport(AVFoundation)
+            var cameraStatus = AVCaptureDevice.authorizationStatus(for: .video)
+            if cameraStatus == .notDetermined {
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                cameraStatus = granted ? .authorized : .denied
+            }
+            guard self.isSessionActive else { return }
+            if cameraStatus == .authorized {
+                self.runARSession()
+            } else {
+                Self.logger.notice("Câmera não autorizada (status=\(String(describing: cameraStatus), privacy: .public)). ARSession não iniciada.")
+            }
+            #elseif canImport(ARKit)
+            self.runARSession()
+            #endif
+
+            #if canImport(Speech) && canImport(AVFoundation)
+            guard self.isSessionActive else { return }
+            await self.voiceBridge.requestAuthorizationAndStartAsync()
+            #endif
+        }
 
         #if canImport(StoreKit)
         Task { [storeKitGate] in
@@ -171,7 +195,32 @@ public final class SpatialSessionOrchestrator: NSObject {
         #endif
     }
 
+    #if canImport(ARKit)
+    private func runARSession() {
+        arSession.delegate = self
+        guard ARWorldTrackingConfiguration.isSupported else {
+            Self.logger.notice("ARWorldTrackingConfiguration não suportado neste dispositivo.")
+            return
+        }
+        let configuration = ARWorldTrackingConfiguration()
+        #if canImport(CoreLocation)
+        let locStatus = locationManager.authorizationStatus
+        let isLocationAuthorized = (locStatus == .authorizedWhenInUse || locStatus == .authorizedAlways)
+        configuration.worldAlignment = isLocationAuthorized ? .gravityAndHeading : .gravity
+        #else
+        configuration.worldAlignment = .gravity
+        #endif
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
+            configuration.frameSemantics.insert(.smoothedSceneDepth)
+        } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            configuration.frameSemantics.insert(.sceneDepth)
+        }
+        arSession.run(configuration)
+    }
+    #endif
+
     public func pauseSession() {
+        isSessionActive = false
         #if canImport(ARKit)
         arSession.pause()
         #endif
@@ -658,6 +707,16 @@ extension SpatialSessionOrchestrator: ARSessionDelegate {
         Task { @MainActor [weak self] in
             self?.ingestFusionBatch(batch)
         }
+    }
+
+    public nonisolated func session(_ session: ARSession, didFailWithError error: any Error) {
+        _ = session
+        Self.logger.error("ARSession falhou com erro: \(error.localizedDescription, privacy: .public)")
+    }
+
+    public nonisolated func sessionWasInterrupted(_ session: ARSession) {
+        _ = session
+        Self.logger.notice("ARSession interrompida pelo sistema.")
     }
 }
 #endif

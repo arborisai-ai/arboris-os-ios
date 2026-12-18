@@ -122,10 +122,25 @@ public final class StoreKitGate: @unchecked Sendable {
     }
 
     #if canImport(StoreKit)
-    /// Sincroniza entitlements ativos diretamente via StoreKit 2 (`Transaction.currentEntitlements`).
+    /// Sincroniza entitlements ativos diretamente via StoreKit 2 (`AppTransaction.shared` + `Transaction.currentEntitlements`).
+    /// Em builds sideloaded / sem App Store, degrada graciosamente para `.free` sem travar o boot.
     public func refreshEntitlementsFromStoreKit() async -> ArborisTier {
+        do {
+            let appTransactionResult = try await AppTransaction.shared
+            guard case .verified = appTransactionResult else {
+                setTier(.free)
+                return .free
+            }
+        } catch {
+            setTier(.free)
+            return .free
+        }
+
         var resolvedTier: ArborisTier = .free
         for await verificationResult in Transaction.currentEntitlements {
+            if Task.isCancelled {
+                break
+            }
             if case .verified(let transaction) = verificationResult,
                transaction.productID == Self.proProductIdentifier,
                transaction.revocationDate == nil {

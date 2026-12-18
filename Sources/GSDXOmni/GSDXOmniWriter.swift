@@ -60,12 +60,16 @@ public struct GSDXOmniWriter: Sendable {
 
             if !splats.isEmpty {
                 splats.withUnsafeBytes { src in
-                    _ = memcpy(base.advanced(by: splatsOffset), src.baseAddress!, splatsBytes)
+                    if let srcBase = src.baseAddress {
+                        _ = memcpy(base.advanced(by: splatsOffset), srcBase, splatsBytes)
+                    }
                 }
             }
             if !parametricItems.isEmpty {
                 parametricItems.withUnsafeBytes { src in
-                    _ = memcpy(base.advanced(by: parametricOffset), src.baseAddress!, parametricBytes)
+                    if let srcBase = src.baseAddress {
+                        _ = memcpy(base.advanced(by: parametricOffset), srcBase, parametricBytes)
+                    }
                 }
             }
 
@@ -77,7 +81,9 @@ public struct GSDXOmniWriter: Sendable {
             header.crc64_xz = CRC64XZ.compute(payloadPtr)
 
             withUnsafeBytes(of: &header) { hdrBytes in
-                _ = memcpy(base, hdrBytes.baseAddress!, headerSize)
+                if let hdrBase = hdrBytes.baseAddress {
+                    _ = memcpy(base, hdrBase, headerSize)
+                }
             }
         }
 

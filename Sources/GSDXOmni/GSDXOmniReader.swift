@@ -25,18 +25,23 @@ public struct GSDXOmniReader: Sendable {
         guard data.count >= headerSize else { throw GSDXOmniError.truncatedFile }
 
         return try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else {
+                throw GSDXOmniError.truncatedFile
+            }
             let header = raw.load(as: GsdxHeaderV10Omni.self)
             guard header.magic == GSDX_MAGIC_V10 else { throw GSDXOmniError.invalidMagic }
             guard header.version == GSDX_VERSION_V10 else {
                 throw GSDXOmniError.unsupportedVersion(header.version)
             }
-            guard data.count >= Int(header.total_file_bytes) else {
+            guard let totalFileBytes = Int(exactly: header.total_file_bytes),
+                  totalFileBytes >= headerSize,
+                  data.count >= totalFileBytes else {
                 throw GSDXOmniError.truncatedFile
             }
 
             let payloadPtr = UnsafeRawBufferPointer(
-                start: raw.baseAddress!.advanced(by: headerSize),
-                count: Int(header.total_file_bytes) - headerSize
+                start: base.advanced(by: headerSize),
+                count: totalFileBytes - headerSize
             )
             let actualCRC = CRC64XZ.compute(payloadPtr)
             guard actualCRC == header.crc64_xz else {
@@ -45,17 +50,31 @@ public struct GSDXOmniReader: Sendable {
 
             var splats: [GsdxSplat24B] = []
             if header.splat_count > 0 {
-                let offset = Int(header.offset_splats_24b)
-                let count = Int(header.splat_count)
-                let ptr = raw.baseAddress!.advanced(by: offset).assumingMemoryBound(to: GsdxSplat24B.self)
+                guard let offset = Int(exactly: header.offset_splats_24b),
+                      let count = Int(exactly: header.splat_count) else {
+                    throw GSDXOmniError.truncatedFile
+                }
+                let (byteCount, mulOverflow) = count.multipliedReportingOverflow(by: MemoryLayout<GsdxSplat24B>.stride)
+                let (endOffset, addOverflow) = offset.addingReportingOverflow(byteCount)
+                guard !mulOverflow, !addOverflow, offset >= headerSize, endOffset <= totalFileBytes else {
+                    throw GSDXOmniError.truncatedFile
+                }
+                let ptr = base.advanced(by: offset).assumingMemoryBound(to: GsdxSplat24B.self)
                 splats = Array(UnsafeBufferPointer(start: ptr, count: count))
             }
 
             var items: [GsdxParametricItem64B] = []
             if header.parametric_count > 0 && header.offset_parametric_bom > 0 {
-                let offset = Int(header.offset_parametric_bom)
-                let count = Int(header.parametric_count)
-                let ptr = raw.baseAddress!.advanced(by: offset).assumingMemoryBound(to: GsdxParametricItem64B.self)
+                guard let offset = Int(exactly: header.offset_parametric_bom),
+                      let count = Int(exactly: header.parametric_count) else {
+                    throw GSDXOmniError.truncatedFile
+                }
+                let (byteCount, mulOverflow) = count.multipliedReportingOverflow(by: MemoryLayout<GsdxParametricItem64B>.stride)
+                let (endOffset, addOverflow) = offset.addingReportingOverflow(byteCount)
+                guard !mulOverflow, !addOverflow, offset >= headerSize, endOffset <= totalFileBytes else {
+                    throw GSDXOmniError.truncatedFile
+                }
+                let ptr = base.advanced(by: offset).assumingMemoryBound(to: GsdxParametricItem64B.self)
                 items = Array(UnsafeBufferPointer(start: ptr, count: count))
             }
 

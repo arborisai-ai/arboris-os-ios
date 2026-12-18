@@ -336,27 +336,42 @@ extension LiDARFusionPipeline {
             throw LiDARFusionError.emptyBatch
         }
         let depthMap = depthData.depthMap
-        let confidenceMap = depthData.confidenceMap
+        guard CVPixelBufferGetPixelFormatType(depthMap) == kCVPixelFormatType_DepthFloat32 else {
+            throw LiDARFusionError.emptyBatch
+        }
 
-        _ = CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        let depthLockStatus = CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        guard depthLockStatus == kCVReturnSuccess else {
+            throw LiDARFusionError.emptyBatch
+        }
         defer { _ = CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
-        if let confidenceMap {
-            _ = CVPixelBufferLockBaseAddress(confidenceMap, .readOnly)
-        }
-        defer {
-            if let confidenceMap {
-                _ = CVPixelBufferUnlockBaseAddress(confidenceMap, .readOnly)
-            }
-        }
 
         let width = CVPixelBufferGetWidth(depthMap)
         let height = CVPixelBufferGetHeight(depthMap)
         let depthBytesPerRow = CVPixelBufferGetBytesPerRow(depthMap)
-        guard let depthBase = CVPixelBufferGetBaseAddress(depthMap) else {
+        guard width > 0,
+              height > 0,
+              depthBytesPerRow >= width * MemoryLayout<Float32>.stride,
+              let depthBase = CVPixelBufferGetBaseAddress(depthMap) else {
             throw LiDARFusionError.emptyBatch
         }
-        let confBase = confidenceMap.flatMap { CVPixelBufferGetBaseAddress($0) }
-        let confBytesPerRow = confidenceMap.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
+
+        var lockedConfidenceMap: CVPixelBuffer?
+        if let candidateConf = depthData.confidenceMap,
+           CVPixelBufferGetWidth(candidateConf) >= width,
+           CVPixelBufferGetHeight(candidateConf) >= height,
+           CVPixelBufferGetBytesPerRow(candidateConf) >= width * MemoryLayout<UInt8>.stride,
+           CVPixelBufferLockBaseAddress(candidateConf, .readOnly) == kCVReturnSuccess {
+            lockedConfidenceMap = candidateConf
+        }
+        defer {
+            if let lockedConfidenceMap {
+                _ = CVPixelBufferUnlockBaseAddress(lockedConfidenceMap, .readOnly)
+            }
+        }
+
+        let confBase = lockedConfidenceMap.flatMap { CVPixelBufferGetBaseAddress($0) }
+        let confBytesPerRow = lockedConfidenceMap.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
 
         let k = frame.camera.intrinsics
         let imgRes = frame.camera.imageResolution

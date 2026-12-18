@@ -100,7 +100,10 @@ public enum SpatialScenePacker: Sendable {
             )
         }
 
-        let offset = Int(bitPattern: dst.baseAddress!) - Int(bitPattern: arena.baseAddress)
+        guard let dstBase = dst.baseAddress else {
+            return nil
+        }
+        let offset = Int(bitPattern: dstBase) - Int(bitPattern: arena.baseAddress)
         return PackedArenaSlice(buffer: dst, byteOffset: offset)
     }
 
@@ -146,7 +149,10 @@ public enum SpatialScenePacker: Sendable {
             )
         }
 
-        let offset = Int(bitPattern: dst.baseAddress!) - Int(bitPattern: arena.baseAddress)
+        guard let dstBase = dst.baseAddress else {
+            return nil
+        }
+        let offset = Int(bitPattern: dstBase) - Int(bitPattern: arena.baseAddress)
         return PackedArenaSlice(buffer: dst, byteOffset: offset)
     }
 
