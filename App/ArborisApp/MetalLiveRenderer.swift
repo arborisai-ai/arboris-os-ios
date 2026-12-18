@@ -496,7 +496,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
 
-        _ = makeUniversalLensUniforms(viewProj: viewProj)
+        _ = makeUniversalLensUniforms(viewProj: viewProj, orchestrator: orchestrator)
 
         // 4f. Gota-Mãe Heptacamada (C1–C7) + Dock Líquido na base ao alcance do polegar
         if let dropPipe = motherDropPipeline {
@@ -739,7 +739,10 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
         return (texY, texCbCr)
     }
 
-    private func makeUniversalLensUniforms(viewProj: simd_float4x4) -> UniversalLensUniformsGPU {
+    private func makeUniversalLensUniforms(
+        viewProj: simd_float4x4,
+        orchestrator: SpatialSessionOrchestrator
+    ) -> UniversalLensUniformsGPU {
         let recipe = orchestrator.lensEngine.activeRecipe
         let w = recipe.mrtWeights
         return UniversalLensUniformsGPU(
