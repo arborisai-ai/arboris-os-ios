@@ -1,0 +1,50 @@
+name: ArborisAIOS
+options:
+  bundleIdPrefix: ai.arboris
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "16.0"
+
+packages:
+  ArborisCore:
+    path: .
+
+targets:
+  ArborisApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: App/ArborisApp
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.arboris.os
+        PRODUCT_NAME: ArborisApp
+        MARKETING_VERSION: "1.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+        INFOPLIST_FILE: App/ArborisApp/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+    dependencies:
+      - package: ArborisCore
+        product: GSDXOmni
+      - package: ArborisCore
+        product: MetalEngine
+      - package: ArborisCore
+        product: SpatialUI
+      - package: ArborisCore
+        product: IntentAndResearch
+      - package: ArborisCore
+        product: Monetization
+
+schemes:
+  ArborisApp:
+    build:
+      targets:
+        ArborisApp: all

@@ -15,3 +15,21 @@ jobs:
         run: swift --version
       - name: Build & Test (Zero Warnings)
         run: swift test --enable-code-coverage -Xswiftc -warnings-as-errors
+
+  ios-app-build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode Project
+        run: xcodegen generate
+      - name: Build iOS App (Generic iOS Device, Release, Zero Warnings)
+        run: >
+          xcodebuild
+          -project ArborisAIOS.xcodeproj
+          -scheme ArborisApp
+          -destination 'generic/platform=iOS'
+          -configuration Release
+          CODE_SIGNING_ALLOWED=NO
+          build
