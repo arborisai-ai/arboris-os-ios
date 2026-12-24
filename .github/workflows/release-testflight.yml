@@ -13,12 +13,6 @@ jobs:
     runs-on: macos-26
     env:
       BUNDLE_ID: ai.arboris.os
-      KEYCHAIN_PATH: ${{ runner.temp }}/arboris_dist.keychain-db
-      PROFILE_PATH: ${{ runner.temp }}/arboris_dist.mobileprovision
-      CERT_PATH: ${{ runner.temp }}/arboris_dist.p12
-      ARCHIVE_PATH: ${{ runner.temp }}/ArborisApp.xcarchive
-      EXPORT_DIR: ${{ runner.temp }}/export
-      EXPORT_OPTIONS_PLIST: ${{ runner.temp }}/ExportOptions.plist
     steps:
       - uses: actions/checkout@v4
 
@@ -38,6 +32,14 @@ jobs:
               exit 1
             fi
           done
+          {
+            echo "KEYCHAIN_PATH=${RUNNER_TEMP}/arboris_dist.keychain-db"
+            echo "PROFILE_PATH=${RUNNER_TEMP}/arboris_dist.mobileprovision"
+            echo "CERT_PATH=${RUNNER_TEMP}/arboris_dist.p12"
+            echo "ARCHIVE_PATH=${RUNNER_TEMP}/ArborisApp.xcarchive"
+            echo "EXPORT_DIR=${RUNNER_TEMP}/export"
+            echo "EXPORT_OPTIONS_PLIST=${RUNNER_TEMP}/ExportOptions.plist"
+          } >> "$GITHUB_ENV"
 
       - name: Install XcodeGen & Generate Xcode Project
         run: |
@@ -74,9 +76,11 @@ jobs:
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
           cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
 
-          echo "PROFILE_UUID=$PROFILE_UUID" >> "$GITHUB_ENV"
-          echo "PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
-          echo "TEAM_ID=$TEAM_ID" >> "$GITHUB_ENV"
+          {
+            echo "PROFILE_UUID=$PROFILE_UUID"
+            echo "PROFILE_NAME=$PROFILE_NAME"
+            echo "TEAM_ID=$TEAM_ID"
+          } >> "$GITHUB_ENV"
 
       - name: Archive & Export IPA (App Store Connect)
         run: |
@@ -150,8 +154,8 @@ jobs:
       - name: Clean Up Temporary Keychain & Signing Material
         if: always()
         run: |
-          security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
-          rm -f "$CERT_PATH" "$PROFILE_PATH" "${RUNNER_TEMP}/profile.plist"
+          security delete-keychain "${KEYCHAIN_PATH:-${RUNNER_TEMP}/arboris_dist.keychain-db}" 2>/dev/null || true
+          rm -f "${RUNNER_TEMP}/arboris_dist.p12" "${RUNNER_TEMP}/arboris_dist.mobileprovision" "${RUNNER_TEMP}/profile.plist"
           rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_"*.p8
           if [ -n "${PROFILE_UUID:-}" ]; then
             rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
