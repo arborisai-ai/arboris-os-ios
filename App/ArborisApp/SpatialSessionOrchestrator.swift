@@ -16,26 +16,26 @@ import MetalKit
 #endif
 
 /// Uniforms binários alinhados ao layout de `MotherDropUniforms` em `MotherDropSDF.metal`.
-struct MotherDropGPUUniforms {
-    var viewportSize: SIMD2<Float>
-    var thumbAnchorNDC: SIMD2<Float>
-    var dropRadiusNDC: Float
-    var dockExpansion: Float
-    var smoothK: Float
-    var timeSeconds: Float
-    var truthmodeConfidence: Float
-    var fsmState: UInt32
-    var activeCapsuleCount: UInt32
-    var padding0: UInt32 = 0
-    var capsuleOffsetsNDC: (
+public struct MotherDropGPUUniforms {
+    public var viewportSize: SIMD2<Float>
+    public var thumbAnchorNDC: SIMD2<Float>
+    public var dropRadiusNDC: Float
+    public var dockExpansion: Float
+    public var smoothK: Float
+    public var timeSeconds: Float
+    public var truthmodeConfidence: Float
+    public var fsmState: UInt32
+    public var activeCapsuleCount: UInt32
+    public var padding0: UInt32 = 0
+    public var capsuleOffsetsNDC: (
         SIMD2<Float>, SIMD2<Float>, SIMD2<Float>,
         SIMD2<Float>, SIMD2<Float>, SIMD2<Float>
     )
 }
 
-/// Orquestrador de sessão espacial em 120 FPS (Genlock) conectando ARKit LiDAR, Metal Heap Zero,
-/// Gota-Mãe ST0–ST8, Painéis CB-01..CB-06, IntentRouter, Lente Universal MRT, Powers of Ten,
-/// Bússola J2000, Second Brain, Pesquisa MCP, CloudSync Fase 1 e StoreKitGate 3D.
+/// Orquestrador de sessão espacial em 120 FPS (Genlock) conectando ARKit LiDAR, `MetalLiveRenderer`
+/// (Heap Zero), Gota-Mãe ST0–ST8, Painéis CB-01..CB-06, IntentRouter, Lente Universal MRT,
+/// Powers of Ten, Bússola J2000, Second Brain, Pesquisa MCP, CloudSync Fase 1 e StoreKitGate 3D.
 @MainActor
 public final class SpatialSessionOrchestrator: NSObject {
     public static let targetGenlockFPS: Int = 120
@@ -45,7 +45,9 @@ public final class SpatialSessionOrchestrator: NSObject {
     public let arena: MetalArenaAllocator
     public let lidarPipeline: LiDARFusionPipeline
     public private(set) var latestFusionBatch: LiDARFusionBatch?
+    public private(set) var lastPersistedGSDXURL: URL?
     public private(set) var latestResolvedIntent: ResolvedIntent
+    public private(set) var currentTruthmodeConfidence: Float = 0.98
 
     // Interface Espacial 0% HUD 2D
     public private(set) var motherDropController: MotherDropController
@@ -64,19 +66,12 @@ public final class SpatialSessionOrchestrator: NSObject {
     public let cloudSync: LocalOnlySyncProvider
     public let storeKitGate: StoreKitGate
 
-    private let sessionStartUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
-    private var lastFrameTimestamp: TimeInterval = ProcessInfo.processInfo.systemUptime
-    private var viewportSizePixels: SIMD2<Float> = SIMD2<Float>(1290, 2796)
-    private var latestConfidence: Float = 0.98
-
     #if canImport(ARKit)
     public let arSession = ARSession()
     #endif
 
-    #if canImport(Metal)
-    private var metalDevice: (any MTLDevice)?
-    private var commandQueue: (any MTLCommandQueue)?
-    private var motherDropPipelineState: (any MTLRenderPipelineState)?
+    #if canImport(MetalKit) && canImport(ARKit)
+    public private(set) var liveRenderer: MetalLiveRenderer?
     #endif
 
     public override init() {
@@ -108,7 +103,7 @@ public final class SpatialSessionOrchestrator: NSObject {
         self.platenSystem.sync(with: self.motherDropController)
     }
 
-    /// Inicia o pipeline de captura ARKit LiDAR e sincroniza entitlements StoreKit 2 sem bloquear o frame loop.
+    /// Inicia o pipeline de captura ARKit LiDAR e sincroniza entitlements StoreKit 2.
     public func startSession() {
         #if canImport(ARKit)
         arSession.delegate = self
@@ -137,33 +132,73 @@ public final class SpatialSessionOrchestrator: NSObject {
         #endif
     }
 
-    #if canImport(MetalKit)
-    /// Configura o host `MTKView` em 120 FPS (Genlock) e compila o shader SDF da Gota-Mãe.
+    #if canImport(MetalKit) && canImport(ARKit)
+    /// Conecta o `MTKView` em tela cheia ao `MetalLiveRenderer` em 120 FPS (Genlock).
     public func attach(to mtkView: MTKView) {
-        guard let device = mtkView.device ?? MTLCreateSystemDefaultDevice() else { return }
-        mtkView.device = device
-        mtkView.preferredFramesPerSecond = Self.targetGenlockFPS
-        mtkView.colorPixelFormat = .bgra8Unorm
-        mtkView.clearColor = MTLClearColor(red: 0.02, green: 0.04, blue: 0.07, alpha: 1.0)
-        mtkView.delegate = self
+        self.liveRenderer = MetalLiveRenderer(orchestrator: self, mtkView: mtkView)
+    }
 
-        self.metalDevice = device
-        self.commandQueue = device.makeCommandQueue()
-        self.motherDropPipelineState = buildMotherDropPipeline(
-            device: device,
-            pixelFormat: mtkView.colorPixelFormat
-        )
+    /// Retorna o `ARFrame` mais recente da `ARSession` para consumo direto no render loop 120 Hz.
+    public func latestARFrame() -> ARFrame? {
+        arSession.currentFrame
     }
     #endif
 
-    // MARK: - Interação na Zona do Polegar (Gota-Mãe na base — 0% HUD 2D)
+    // MARK: - Ciclo 120 FPS & Telemetria Truthmode
+
+    public func stepSpatialSimulation(deltaTime: Float) {
+        platenSystem.sync(
+            with: motherDropController,
+            overrideIntent: latestResolvedIntent.spatialIntent,
+            deltaTime: deltaTime
+        )
+    }
+
+    public func recordLiveFrameTelemetry(u95Mm: Float, totalSamples: Int, probabilisticCount: Int) {
+        motherDropController.updateTruthmodeTelemetry(u95Mm: u95Mm)
+        let safeTotal = max(1, totalSamples)
+        let detRatio = Float(max(0, safeTotal - probabilisticCount)) / Float(safeTotal)
+        currentTruthmodeConfidence = probabilisticCount > 0 ? min(0.94, detRatio) : 0.99
+    }
+
+    public func makeMotherDropGPUUniforms(
+        viewportSize: SIMD2<Float>,
+        elapsedSeconds: Float
+    ) -> MotherDropGPUUniforms {
+        let proj = motherDropController.liquidDockProjection
+        func offsetAt(_ idx: Int) -> SIMD2<Float> {
+            idx < proj.capsuleOffsetsNDC.count ? proj.capsuleOffsetsNDC[idx] : .zero
+        }
+        return MotherDropGPUUniforms(
+            viewportSize: viewportSize,
+            thumbAnchorNDC: motherDropController.thumbAnchor.ndcPosition,
+            dropRadiusNDC: 0.085,
+            dockExpansion: proj.expansion,
+            smoothK: proj.smoothMinK,
+            timeSeconds: elapsedSeconds,
+            truthmodeConfidence: currentTruthmodeConfidence,
+            fsmState: UInt32(motherDropController.state.rawValue),
+            activeCapsuleCount: UInt32(min(6, proj.visibleCapsuleCount)),
+            capsuleOffsetsNDC: (
+                offsetAt(0), offsetAt(1), offsetAt(2),
+                offsetAt(3), offsetAt(4), offsetAt(5)
+            )
+        )
+    }
+
+    // MARK: - Gestos reais na Zona do Polegar (Gota-Mãe na base — 0% HUD 2D)
 
     public func handleThumbProximity(normalizedBottomUp point: SIMD2<Float>) {
         guard isNearMotherDrop(point) else { return }
         applyMotherDropEvent(.hoverOrTouchProximity)
     }
 
+    /// Toque simples na Gota-Mãe -> ST2 Menu Radial (ou encerra ST7 Ultra-Scan gravando `.GSDX`).
     public func handleThumbSingleTap(normalizedBottomUp point: SIMD2<Float>) {
+        if motherDropController.state == .st7UltraScan {
+            finishUltraScanAndPersistGSDX()
+            return
+        }
         if isNearMotherDrop(point) {
             applyMotherDropEvent(.singleTap)
         } else if motherDropController.state != .st0Quiescent {
@@ -171,57 +206,113 @@ public final class SpatialSessionOrchestrator: NSObject {
         }
     }
 
+    /// Duplo toque na Gota-Mãe -> ST3 Bússola Celestial J2000 / Metrologia.
     public func handleThumbDoubleTap(normalizedBottomUp point: SIMD2<Float>) {
         guard isNearMotherDrop(point) else { return }
+        if motherDropController.state == .st7UltraScan {
+            finishUltraScanAndPersistGSDX()
+        }
         applyMotherDropEvent(.doubleTap)
     }
 
-    public func handleThumbZenHold() {
-        applyMotherDropEvent(.holdZen)
+    /// Toque longo na zona do polegar -> inicia ou encerra ST7 Ultra-Scan LiDAR.
+    /// Ao encerrar ST7, grava o `.GSDX v10-OMNI` em `Documents/`, valida via `GSDXOmniReader`
+    /// e indexa automaticamente no `SecondBrainStore`.
+    public func handleThumbLongPressUltraScan(normalizedBottomUp point: SIMD2<Float>) {
+        guard isNearMotherDrop(point) else {
+            applyMotherDropEvent(.holdZen)
+            return
+        }
+        if motherDropController.state == .st7UltraScan {
+            finishUltraScanAndPersistGSDX()
+            return
+        }
+        // Respeita o grafo estrito da FSM ST0–ST8 despertando ST0/ST4 -> ST1 antes de ST7
+        if motherDropController.state == .st0Quiescent || motherDropController.state == .st4ZenSilence {
+            applyMotherDropEvent(.hoverOrTouchProximity)
+        }
+        applyMotherDropEvent(.startUltraScan)
     }
 
+    /// Pinça -> Zoom Infinito *Powers of Ten* (`10^-9 m` a `10^+11 m`).
     public func handleScalePinch(deltaDecades: Float) {
         let decision = storeKitGate.evaluateAccess(to: .powersOfTenFull)
         if case .requiresDiegeticUpgrade = decision {
-            // Projeta oferta 3D diegética em CB-06 via Gota-Mãe (nunca modal 2D)
+            if motherDropController.state == .st0Quiescent || motherDropController.state == .st4ZenSilence {
+                applyMotherDropEvent(.hoverOrTouchProximity)
+            }
             applyMotherDropEvent(.activateCapsule(.construction))
             return
         }
-        if let state = try? powersOfTenZoom.zoom(byDeltaDecades: deltaDecades, confidence: latestConfidence) {
+        if let state = try? powersOfTenZoom.zoom(
+            byDeltaDecades: deltaDecades,
+            confidence: currentTruthmodeConfidence
+        ) {
+            if motherDropController.state == .st0Quiescent || motherDropController.state == .st4ZenSilence {
+                applyMotherDropEvent(.hoverOrTouchProximity)
+            }
             applyMotherDropEvent(.enterPowersOfTen(scaleExponentM: state.scaleExponentM))
         }
     }
 
-    /// Exporta o lote LiDAR atual para `.GSDX v10-OMNI`, indexa no Second Brain e registra na fila Fase 2.
-    public func exportLatestCapture(
+    /// Encerra ST7 Ultra-Scan, persiste `.GSDX v10-OMNI` em `Documents/`, valida `CRC-64/XZ`
+    /// via `GSDXOmniReader` e indexa automaticamente no `SecondBrainStore`.
+    public func finishUltraScanAndPersistGSDX(
+        label: String = "Captura LiDAR Truthmode",
+        category: SpatialMemoryCategory = .scenario
+    ) {
+        let capturedBatch = latestFusionBatch
+        applyMotherDropEvent(.returnToRest)
+
+        guard let batch = capturedBatch else { return }
+        let timestampLabel = "\(label) (\(Int(Date().timeIntervalSince1970)))"
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.persistGSDXCapture(
+                batch: batch,
+                label: timestampLabel,
+                category: category
+            )
+        }
+    }
+
+    /// Grava `.GSDX v10-OMNI` real em `Documents/`, valida leitura `mmap` + `CRC-64/XZ` e indexa no Second Brain.
+    public func persistGSDXCapture(
+        batch: LiDARFusionBatch,
         label: String,
         category: SpatialMemoryCategory = .object
-    ) async throws -> URL? {
-        guard let batch = latestFusionBatch else { return nil }
+    ) async throws -> URL {
         let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let fileURL = docsDir.appendingPathComponent("capture_\(UUID().uuidString).gsdx")
+        let fileURL = docsDir.appendingPathComponent("arboris_\(UUID().uuidString).gsdx")
+
         try lidarPipeline.exportToGSDX(
             batch: batch,
             to: fileURL,
             scaleExponentM: powersOfTenZoom.currentState.scaleExponentM
         )
-        let doc = try GSDXOmniReader().read(from: fileURL)
-        let anchor = doc.splats.first.map { SIMD3<Float>($0.pos_xyz.0, $0.pos_xyz.1, $0.pos_xyz.2) } ?? .zero
+
+        // Validação imediata pós-gravação (mmap + integridade CRC-64/XZ)
+        let verifiedDoc = try GSDXOmniReader().read(from: fileURL)
+        let anchor = verifiedDoc.splats.first.map {
+            SIMD3<Float>($0.pos_xyz.0, $0.pos_xyz.1, $0.pos_xyz.2)
+        } ?? .zero
+
         let node = SpatialMemoryNode(
             gsdxFilePath: fileURL.path,
             anchorXYZ: anchor,
             label: label,
             category: category,
-            notes: "Capturado via LiDAR Truthmode (U95 = \(doc.header.truthmode_u95_mm) mm).",
+            notes: "Captura real LiDAR Truthmode (splats=\(verifiedDoc.splats.count), U95=\(verifiedDoc.header.truthmode_u95_mm) mm).",
             lensRecipeHash: lensEngine.recipeHash()
         )
         try secondBrain.upsert(node)
         _ = try await cloudSync.enqueueUpload(
             nodeID: node.id,
             gsdxURL: fileURL,
-            crc64XZ: doc.header.crc64_xz
+            crc64XZ: verifiedDoc.header.crc64_xz
         )
+        lastPersistedGSDXURL = fileURL
         return fileURL
     }
 
@@ -231,7 +322,7 @@ public final class SpatialSessionOrchestrator: NSObject {
         let anchor = motherDropController.thumbAnchor
         let dx = normalizedBottomUp.x - anchor.normalizedU
         let dy = normalizedBottomUp.y - anchor.normalizedV
-        return (dx * dx + dy * dy).squareRoot() <= 0.22
+        return (dx * dx + dy * dy).squareRoot() <= 0.24
     }
 
     private func applyMotherDropEvent(_ event: MotherDropEvent) {
@@ -244,106 +335,17 @@ public final class SpatialSessionOrchestrator: NSObject {
 
     private func ingestFusionBatch(_ batch: LiDARFusionBatch) {
         latestFusionBatch = batch
-        motherDropController.updateTruthmodeTelemetry(u95Mm: batch.aggregateU95Mm)
-        let total = max(1, batch.records.count)
-        let detRatio = Float(batch.deterministicCount) / Float(total)
-        latestConfidence = batch.hasProbabilisticEnvelope ? min(0.94, detRatio) : 0.99
-    }
-
-    #if canImport(Metal)
-    private func buildMotherDropPipeline(
-        device: any MTLDevice,
-        pixelFormat: MTLPixelFormat
-    ) -> (any MTLRenderPipelineState)? {
-        guard let library = try? MetalShaderCatalog.makeLibrary(
-            device: device,
-            named: MetalShaderCatalog.motherDropSDFName
-        ) else {
-            return nil
-        }
-        guard let vertexFn = library.makeFunction(name: "mother_drop_vertex"),
-              let fragmentFn = library.makeFunction(name: "mother_drop_sdf_fragment") else {
-            return nil
-        }
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = vertexFn
-        descriptor.fragmentFunction = fragmentFn
-        descriptor.colorAttachments[0].pixelFormat = pixelFormat
-        descriptor.colorAttachments[0].isBlendingEnabled = true
-        descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
-        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        return try? device.makeRenderPipelineState(descriptor: descriptor)
-    }
-
-    private func makeCurrentMotherDropUniforms() -> MotherDropGPUUniforms {
-        let proj = motherDropController.liquidDockProjection
-        func offsetAt(_ idx: Int) -> SIMD2<Float> {
-            idx < proj.capsuleOffsetsNDC.count ? proj.capsuleOffsetsNDC[idx] : .zero
-        }
-        return MotherDropGPUUniforms(
-            viewportSize: viewportSizePixels,
-            thumbAnchorNDC: motherDropController.thumbAnchor.ndcPosition,
-            dropRadiusNDC: 0.085,
-            dockExpansion: proj.expansion,
-            smoothK: proj.smoothMinK,
-            timeSeconds: Float(ProcessInfo.processInfo.systemUptime - sessionStartUptime),
-            truthmodeConfidence: latestConfidence,
-            fsmState: UInt32(motherDropController.state.rawValue),
-            activeCapsuleCount: UInt32(min(6, proj.visibleCapsuleCount)),
-            capsuleOffsetsNDC: (
-                offsetAt(0), offsetAt(1), offsetAt(2),
-                offsetAt(3), offsetAt(4), offsetAt(5)
-            )
+        recordLiveFrameTelemetry(
+            u95Mm: batch.aggregateU95Mm,
+            totalSamples: batch.records.count,
+            probabilisticCount: batch.probabilisticCount
         )
     }
-    #endif
 }
-
-#if canImport(MetalKit)
-extension SpatialSessionOrchestrator: MTKViewDelegate {
-    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        viewportSizePixels = SIMD2<Float>(Float(max(1.0, size.width)), Float(max(1.0, size.height)))
-    }
-
-    public func draw(in view: MTKView) {
-        // Heap Zero (0.00 B/frame): reseta arena linear em O(1) no início de cada frame 120 Hz
-        arena.resetFrame()
-
-        let now = ProcessInfo.processInfo.systemUptime
-        let dt = Float(max(0.001, min(0.05, now - lastFrameTimestamp)))
-        lastFrameTimestamp = now
-        platenSystem.sync(
-            with: motherDropController,
-            overrideIntent: latestResolvedIntent.spatialIntent,
-            deltaTime: dt
-        )
-
-        guard let commandBuffer = commandQueue?.makeCommandBuffer(),
-              let passDescriptor = view.currentRenderPassDescriptor,
-              let drawable = view.currentDrawable,
-              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
-            return
-        }
-
-        if let pipeline = motherDropPipelineState {
-            var uniforms = makeCurrentMotherDropUniforms()
-            encoder.setRenderPipelineState(pipeline)
-            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MotherDropGPUUniforms>.stride, index: 0)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        }
-
-        encoder.endEncoding()
-        commandBuffer.present(drawable)
-        commandBuffer.commit()
-    }
-}
-#endif
 
 #if canImport(ARKit)
 extension SpatialSessionOrchestrator: ARSessionDelegate {
-    /// Extrai amostras `sceneDepth` de forma síncrona e livre de data-races (Swift 6 Strict Concurrency),
+    /// Extrai amostras reais de `sceneDepth` de forma síncrona (Swift 6 Strict Concurrency),
     /// encaminhando apenas o lote `Sendable` `LiDARFusionBatch` para o ator principal.
     public nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
         _ = session

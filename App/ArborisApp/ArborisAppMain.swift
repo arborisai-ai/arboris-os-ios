@@ -25,7 +25,8 @@ struct ArborisAppMain: App {
     }
 }
 
-/// Host puro de `MTKView` em tela cheia encaminhando gestos da zona do polegar para a Gota-Mãe.
+/// Host puro de `MTKView` em tela cheia conectado ao `MetalLiveRenderer` (120 FPS)
+/// e encaminhando gestos da zona do polegar (ST2, ST3, ST7 Ultra-Scan e pinça Powers of Ten).
 private struct Viewport3DMetalHost: UIViewRepresentable {
     let orchestrator: SpatialSessionOrchestrator
 
@@ -53,9 +54,9 @@ private struct Viewport3DMetalHost: UIViewRepresentable {
 
         let longPress = UILongPressGestureRecognizer(
             target: context.coordinator,
-            action: #selector(Coordinator.handleZenLongPress(_:))
+            action: #selector(Coordinator.handleUltraScanLongPress(_:))
         )
-        longPress.minimumPressDuration = 0.65
+        longPress.minimumPressDuration = 0.55
 
         let pinch = UIPinchGestureRecognizer(
             target: context.coordinator,
@@ -94,9 +95,10 @@ private struct Viewport3DMetalHost: UIViewRepresentable {
             orchestrator.handleThumbDoubleTap(normalizedBottomUp: pt)
         }
 
-        @objc func handleZenLongPress(_ gesture: UILongPressGestureRecognizer) {
-            guard gesture.state == .began else { return }
-            orchestrator.handleThumbZenHold()
+        @objc func handleUltraScanLongPress(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began, let view = gesture.view else { return }
+            let pt = normalizedBottomUp(gesture.location(in: view), in: view.bounds.size)
+            orchestrator.handleThumbLongPressUltraScan(normalizedBottomUp: pt)
         }
 
         @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
