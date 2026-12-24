@@ -1,0 +1,17 @@
+name: Arboris AI OS — CI macOS 26 (Swift 6)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Swift 6 Toolchain
+        run: swift --version
+      - name: Build & Test (Zero Warnings)
+        run: swift test --enable-code-coverage -Xswiftc -warnings-as-errors
