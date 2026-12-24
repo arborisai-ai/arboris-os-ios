@@ -10,6 +10,7 @@ public enum MetalShaderCatalog: Sendable {
     public static let universalLensMRTName = "UniversalLensMRT"
     public static let powersOfTenZoomName = "PowersOfTenZoom"
     public static let magneticPlatensAndAnchorsName = "MagneticPlatensAndAnchors"
+    public static let diegeticText3DName = "DiegeticText3D"
 
     public static var requiredShaderNames: [String] {
         [
@@ -17,7 +18,8 @@ public enum MetalShaderCatalog: Sendable {
             motherDropSDFName,
             universalLensMRTName,
             powersOfTenZoomName,
-            magneticPlatensAndAnchorsName
+            magneticPlatensAndAnchorsName,
+            diegeticText3DName
         ]
     }
 

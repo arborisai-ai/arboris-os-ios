@@ -71,9 +71,17 @@ struct PlatenSceneUniformsGPU {
     var pad2: UInt32 = 0
 }
 
+/// Layout espelhado de `DiegeticTextUniforms` em `DiegeticText3D.metal` (80 bytes).
+struct DiegeticTextUniformsGPU {
+    var viewProj: simd_float4x4
+    var viewportSize: SIMD2<Float>
+    var timeSeconds: Float
+    var glyphCount: UInt32
+}
+
 /// Renderizador Metal 120 FPS (Genlock) com Heap Zero, passthrough real YCbCr via `CVMetalTextureCache`,
-/// fusão LiDAR em arena (`LiDARFusionPipeline.fuseIntoArena`), 5 shaders do `MetalShaderCatalog`
-/// (incluindo painéis magnéticos curvos `CB-01..CB-06` e âncoras 3D do `SecondBrainStore`) e 0% HUD 2D.
+/// fusão LiDAR em arena (`LiDARFusionPipeline.fuseIntoArena`), 6 shaders do `MetalShaderCatalog`
+/// (incluindo painéis `CB-01..CB-06`, âncoras do `SecondBrainStore` e texto 3D diegético) e 0% HUD 2D.
 @MainActor
 public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
     private static let maxRenderedSplats: Int = 4096
@@ -125,7 +133,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
     private let commandQueue: any MTLCommandQueue
     private var textureCache: CVMetalTextureCache?
 
-    // Pipelines pré-compilados dos 5 shaders do MetalShaderCatalog + passthrough YCbCr
+    // Pipelines pré-compilados dos 6 shaders do MetalShaderCatalog + passthrough YCbCr
     private var cameraPipeline: (any MTLRenderPipelineState)?
     private var splatCullPipeline: (any MTLComputePipelineState)?
     private var splatRenderPipeline: (any MTLRenderPipelineState)?
@@ -133,6 +141,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
     private var powersOfTenPipeline: (any MTLRenderPipelineState)?
     private var platenRenderPipeline: (any MTLRenderPipelineState)?
     private var anchorRenderPipeline: (any MTLRenderPipelineState)?
+    private var diegeticTextPipeline: (any MTLRenderPipelineState)?
     private var universalLensMRTLibrary: (any MTLLibrary)?
 
     // Buffers GPU pré-alocados uma única vez (Heap Zero — 0.00 B/frame em draw(in:))
@@ -246,8 +255,8 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             }
         }
 
-        // 2b. Empacota na mesma MetalArenaAllocator (Heap Zero) apenas painéis CB-01..CB-06 ativos
-        // e âncoras 3D próximas do SecondBrainStore (0 painéis empacotados em ST0/ST4)
+        // 2b. Empacota na mesma MetalArenaAllocator (Heap Zero):
+        //     painéis CB-01..CB-06 ativos, âncoras próximas do SecondBrainStore e texto 3D diegético (0 em ST0/ST4)
         let packedPlatens = try? SpatialScenePacker.packActivePlatens(
             from: orchestrator.platenSystem,
             into: orchestrator.arena
@@ -257,6 +266,29 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             near: cameraWorldPos,
             maxRadiusMeters: 25.0,
             maxCount: 128,
+            into: orchestrator.arena
+        )
+        let zoomState = orchestrator.powersOfTenZoom.currentState
+        let telemetry = DiegeticTelemetrySnapshot(
+            truthmodeU95Mm: frameU95Mm,
+            truthmodeVerified: orchestrator.currentTruthmodeConfidence >= 0.95,
+            activeLensLabel: SpatialScenePacker.compactLensLabel(for: orchestrator.lensEngine),
+            scaleExponentM: zoomState.scaleExponentM,
+            isCelestialCoupled: zoomState.isCelestialCompassCoupled,
+            hasCelestialLock: zoomState.celestialOrientation?.hasCelestialLock == true,
+            gsdxSplatCount: max(frameSplatCount, UInt32(orchestrator.latestFusionBatch?.records.count ?? 0)),
+            gsdxCRC64Valid: true,
+            bomTotalVolumeCM3: 0.0,
+            bomTotalMassG: 0.0
+        )
+        let packedGlyphs = try? SpatialScenePacker.packDiegeticGlyphs(
+            controller: orchestrator.motherDropController,
+            platenSystem: orchestrator.platenSystem,
+            secondBrain: orchestrator.secondBrain,
+            near: cameraWorldPos,
+            telemetry: telemetry,
+            maxRadiusMeters: 25.0,
+            maxAnchors: 16,
             into: orchestrator.arena
         )
 
@@ -300,7 +332,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             computeEncoder.endEncoding()
         }
 
-        // 4. Render Pass: Câmera YCbCr -> Splats 24B -> Âncoras Second Brain -> Painéis CB-01..06 -> Powers of Ten -> Gota-Mãe C1–C7
+        // 4. Render Pass: Câmera -> Splats -> Âncoras -> Painéis CB-01..06 -> Texto 3D Diegético -> Powers of Ten -> Gota-Mãe
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
             return
         }
@@ -339,7 +371,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             )
         }
 
-        // 4c. Beacons/Âncoras 3D translúcidas do SecondBrainStore + Painéis Curvos CB-01..CB-06 (Heap Zero via arenaMetalBuffer)
+        // 4c. Beacons/Âncoras 3D + Painéis Curvos CB-01..CB-06 + Texto 3D Diegético (tudo via arenaMetalBuffer Heap Zero)
         if let arenaBuf = arenaMetalBuffer {
             var sceneUniforms = PlatenSceneUniformsGPU(
                 viewProj: viewProj,
@@ -374,10 +406,28 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
                     instanceCount: platens.count
                 )
             }
+
+            // 4d. Texto & Medidas 3D Diegéticas (DiegeticText3D.metal — 0 glifos em ST0/ST4)
+            if let glyphs = packedGlyphs, glyphs.count > 0, let textPipe = diegeticTextPipeline {
+                var textUniforms = DiegeticTextUniformsGPU(
+                    viewProj: viewProj,
+                    viewportSize: viewportSize,
+                    timeSeconds: elapsed,
+                    glyphCount: UInt32(glyphs.count)
+                )
+                encoder.setRenderPipelineState(textPipe)
+                encoder.setVertexBuffer(arenaBuf, offset: glyphs.byteOffset, index: 0)
+                encoder.setVertexBytes(&textUniforms, length: MemoryLayout<DiegeticTextUniformsGPU>.stride, index: 1)
+                encoder.drawPrimitives(
+                    type: .triangle,
+                    vertexStart: 0,
+                    vertexCount: 6,
+                    instanceCount: glyphs.count
+                )
+            }
         }
 
-        // 4d. Powers of Ten + Lente Universal
-        let zoomState = orchestrator.powersOfTenZoom.currentState
+        // 4e. Powers of Ten + Lente Universal
         if let zoomPipe = powersOfTenPipeline,
            (orchestrator.motherDropController.state == .st8PowersOfTen || abs(zoomState.scaleExponentM) > 0.05) {
             let q = zoomState.celestialOrientation?.j2000QuatWXYZ ?? SIMD4<Float>(1, 0, 0, 0)
@@ -397,7 +447,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
 
         _ = makeUniversalLensUniforms(viewProj: viewProj)
 
-        // 4e. Gota-Mãe Heptacamada (C1–C7) + Dock Líquido na base ao alcance do polegar
+        // 4f. Gota-Mãe Heptacamada (C1–C7) + Dock Líquido na base ao alcance do polegar
         if let dropPipe = motherDropPipeline {
             var dropUniforms = orchestrator.makeMotherDropGPUUniforms(
                 viewportSize: viewportSize,
@@ -417,7 +467,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    // MARK: - Compilação dos 5 shaders do MetalShaderCatalog + Passthrough YCbCr
+    // MARK: - Compilação dos 6 shaders do MetalShaderCatalog + Passthrough YCbCr
 
     private func compilePipelines(pixelFormat: MTLPixelFormat) {
         // 0. Passthrough YCbCr
@@ -483,7 +533,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             )
         }
 
-        // 5. MagneticPlatensAndAnchors.metal (CB-01..CB-06 Sellmeier + Beacons Second Brain)
+        // 5. MagneticPlatensAndAnchors.metal
         if let platenLib = try? MetalShaderCatalog.makeLibrary(
             device: device,
             named: MetalShaderCatalog.magneticPlatensAndAnchorsName
@@ -504,6 +554,20 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
                     pixelFormat: pixelFormat
                 )
             }
+        }
+
+        // 6. DiegeticText3D.metal (Glifos procedurais 5×7 — 0% CoreText/UIKit)
+        if let textLib = try? MetalShaderCatalog.makeLibrary(
+            device: device,
+            named: MetalShaderCatalog.diegeticText3DName
+        ),
+           let tv = textLib.makeFunction(name: "diegetic_text_vertex"),
+           let tf = textLib.makeFunction(name: "diegetic_text_fragment") {
+            diegeticTextPipeline = makeAlphaBlendedPipeline(
+                vertex: tv,
+                fragment: tf,
+                pixelFormat: pixelFormat
+            )
         }
     }
 
