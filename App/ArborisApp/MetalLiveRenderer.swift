@@ -59,9 +59,21 @@ struct UniversalLensUniformsGPU {
     var truthmodeConfidence: Float
 }
 
+/// Layout espelhado de `PlatenSceneUniforms` em `MagneticPlatensAndAnchors.metal`.
+struct PlatenSceneUniformsGPU {
+    var viewProj: simd_float4x4
+    var viewportSize: SIMD2<Float>
+    var timeSeconds: Float
+    var activePlatenCount: UInt32
+    var activeAnchorCount: UInt32
+    var pad0: UInt32 = 0
+    var pad1: UInt32 = 0
+    var pad2: UInt32 = 0
+}
+
 /// Renderizador Metal 120 FPS (Genlock) com Heap Zero, passthrough real YCbCr via `CVMetalTextureCache`,
-/// fusão LiDAR em arena (`LiDARFusionPipeline.fuseIntoArena`), 4 shaders do `MetalShaderCatalog`
-/// e 0% de overlays 2D.
+/// fusão LiDAR em arena (`LiDARFusionPipeline.fuseIntoArena`), 5 shaders do `MetalShaderCatalog`
+/// (incluindo painéis magnéticos curvos `CB-01..CB-06` e âncoras 3D do `SecondBrainStore`) e 0% HUD 2D.
 @MainActor
 public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
     private static let maxRenderedSplats: Int = 4096
@@ -101,7 +113,6 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
         constexpr sampler s(address::clamp_to_edge, filter::linear);
         const float y = texY.sample(s, in.uv).r;
         const float2 cbcr = texCbCr.sample(s, in.uv).rg - float2(0.5f, 0.5f);
-        // Conversão BT.601 full-range padrão ARKit YCbCr -> RGB
         const float r = clamp(y + 1.402f * cbcr.y, 0.0f, 1.0f);
         const float g = clamp(y - 0.344136f * cbcr.x - 0.714136f * cbcr.y, 0.0f, 1.0f);
         const float b = clamp(y + 1.772f * cbcr.x, 0.0f, 1.0f);
@@ -114,12 +125,14 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
     private let commandQueue: any MTLCommandQueue
     private var textureCache: CVMetalTextureCache?
 
-    // Bibliotecas e pipelines pré-compilados (4 shaders do MetalShaderCatalog + passthrough YCbCr)
+    // Pipelines pré-compilados dos 5 shaders do MetalShaderCatalog + passthrough YCbCr
     private var cameraPipeline: (any MTLRenderPipelineState)?
     private var splatCullPipeline: (any MTLComputePipelineState)?
     private var splatRenderPipeline: (any MTLRenderPipelineState)?
     private var motherDropPipeline: (any MTLRenderPipelineState)?
     private var powersOfTenPipeline: (any MTLRenderPipelineState)?
+    private var platenRenderPipeline: (any MTLRenderPipelineState)?
+    private var anchorRenderPipeline: (any MTLRenderPipelineState)?
     private var universalLensMRTLibrary: (any MTLLibrary)?
 
     // Buffers GPU pré-alocados uma única vez (Heap Zero — 0.00 B/frame em draw(in:))
@@ -191,8 +204,10 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
         // 2. Consome ARFrame real (capturedImage + sceneDepth) e alimenta LiDARFusionPipeline.fuseIntoArena
         let currentFrame = orchestrator.latestARFrame()
         var frameSplatCount: UInt32 = 0
+        var splatByteOffset: Int = 0
         var frameU95Mm: Float = orchestrator.motherDropController.truthmodeU95Mm
         var viewProj = matrix_identity_float4x4
+        var cameraWorldPos = SIMD3<Float>(0, 0, 0)
 
         if let frame = currentFrame {
             let proj = frame.camera.projectionMatrix(
@@ -203,6 +218,8 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             )
             let viewMatrix = frame.camera.viewMatrix(for: .portrait)
             viewProj = simd_mul(proj, viewMatrix)
+            let camCol3 = frame.camera.transform.columns.3
+            cameraWorldPos = SIMD3<Float>(camCol3.x, camCol3.y, camCol3.z)
 
             if let extracted = try? orchestrator.lidarPipeline.extractSamples(from: frame, stride: 12),
                !extracted.samples.isEmpty {
@@ -216,6 +233,9 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
                     arena: orchestrator.arena
                 ) {
                     frameSplatCount = UInt32(fused.buffer.count)
+                    if let ptr = fused.buffer.baseAddress {
+                        splatByteOffset = Int(bitPattern: ptr) - Int(bitPattern: orchestrator.arena.baseAddress)
+                    }
                     frameU95Mm = fused.aggregateU95Mm
                     orchestrator.recordLiveFrameTelemetry(
                         u95Mm: fused.aggregateU95Mm,
@@ -226,7 +246,20 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             }
         }
 
-        // Captura snapshot de contagem visível do frame anterior antes de zerar contador para o compute pass
+        // 2b. Empacota na mesma MetalArenaAllocator (Heap Zero) apenas painéis CB-01..CB-06 ativos
+        // e âncoras 3D próximas do SecondBrainStore (0 painéis empacotados em ST0/ST4)
+        let packedPlatens = try? SpatialScenePacker.packActivePlatens(
+            from: orchestrator.platenSystem,
+            into: orchestrator.arena
+        )
+        let packedAnchors = try? SpatialScenePacker.packNearbyAnchors(
+            from: orchestrator.secondBrain,
+            near: cameraWorldPos,
+            maxRadiusMeters: 25.0,
+            maxCount: 128,
+            into: orchestrator.arena
+        )
+
         if let counterBuf = drawCounterBuffer {
             let counterPtr = counterBuf.contents().assumingMemoryBound(to: UInt32.self)
             previousVisibleSplatCount = min(Int(counterPtr.pointee), Self.maxRenderedSplats)
@@ -256,7 +289,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
                 flags: orchestrator.lensEngine.recipeHash()
             )
             computeEncoder.setComputePipelineState(computePipeline)
-            computeEncoder.setBuffer(splatBuf, offset: 0, index: 0)
+            computeEncoder.setBuffer(splatBuf, offset: splatByteOffset, index: 0)
             computeEncoder.setBuffer(visibleBuf, offset: 0, index: 1)
             computeEncoder.setBuffer(counterBuf, offset: 0, index: 2)
             computeEncoder.setBytes(&splatUniforms, length: MemoryLayout<SplatFrameUniformsGPU>.stride, index: 3)
@@ -267,12 +300,12 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             computeEncoder.endEncoding()
         }
 
-        // 4. Render Pass: Câmera YCbCr -> Splats 24B -> Powers of Ten / Lente Universal -> Gota-Mãe C1–C7
+        // 4. Render Pass: Câmera YCbCr -> Splats 24B -> Âncoras Second Brain -> Painéis CB-01..06 -> Powers of Ten -> Gota-Mãe C1–C7
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
             return
         }
 
-        // 4a. Passthrough real da câmera YCbCr via CVMetalTextureCache (sem overlays 2D)
+        // 4a. Passthrough real da câmera YCbCr via CVMetalTextureCache
         if let frame = currentFrame,
            let camPipe = cameraPipeline,
            let (texY, texCbCr) = makeYCbCrTextures(from: frame.capturedImage) {
@@ -282,7 +315,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
 
-        // 4b. Rasterização de splats GsdxSplat24B com flag de envelope probabilístico Truthmode
+        // 4b. Rasterização de splats GsdxSplat24B com flag Truthmode
         if previousVisibleSplatCount > 0,
            let splatPipe = splatRenderPipeline,
            let visibleBuf = projectedSplatBuffer {
@@ -306,7 +339,44 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             )
         }
 
-        // 4c. Powers of Ten + Lente Universal (ativo em ST8 ou quando o expoente sai da escala base)
+        // 4c. Beacons/Âncoras 3D translúcidas do SecondBrainStore + Painéis Curvos CB-01..CB-06 (Heap Zero via arenaMetalBuffer)
+        if let arenaBuf = arenaMetalBuffer {
+            var sceneUniforms = PlatenSceneUniformsGPU(
+                viewProj: viewProj,
+                viewportSize: viewportSize,
+                timeSeconds: elapsed,
+                activePlatenCount: UInt32(packedPlatens?.count ?? 0),
+                activeAnchorCount: UInt32(packedAnchors?.count ?? 0)
+            )
+
+            if let anchors = packedAnchors, anchors.count > 0, let anchorPipe = anchorRenderPipeline {
+                encoder.setRenderPipelineState(anchorPipe)
+                encoder.setVertexBuffer(arenaBuf, offset: anchors.byteOffset, index: 0)
+                encoder.setVertexBytes(&sceneUniforms, length: MemoryLayout<PlatenSceneUniformsGPU>.stride, index: 1)
+                encoder.setFragmentBytes(&sceneUniforms, length: MemoryLayout<PlatenSceneUniformsGPU>.stride, index: 0)
+                encoder.drawPrimitives(
+                    type: .triangle,
+                    vertexStart: 0,
+                    vertexCount: 6,
+                    instanceCount: anchors.count
+                )
+            }
+
+            if let platens = packedPlatens, platens.count > 0, let platenPipe = platenRenderPipeline {
+                encoder.setRenderPipelineState(platenPipe)
+                encoder.setVertexBuffer(arenaBuf, offset: platens.byteOffset, index: 0)
+                encoder.setVertexBytes(&sceneUniforms, length: MemoryLayout<PlatenSceneUniformsGPU>.stride, index: 1)
+                encoder.setFragmentBytes(&sceneUniforms, length: MemoryLayout<PlatenSceneUniformsGPU>.stride, index: 0)
+                encoder.drawPrimitives(
+                    type: .triangle,
+                    vertexStart: 0,
+                    vertexCount: 6,
+                    instanceCount: platens.count
+                )
+            }
+        }
+
+        // 4d. Powers of Ten + Lente Universal
         let zoomState = orchestrator.powersOfTenZoom.currentState
         if let zoomPipe = powersOfTenPipeline,
            (orchestrator.motherDropController.state == .st8PowersOfTen || abs(zoomState.scaleExponentM) > 0.05) {
@@ -325,10 +395,9 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
 
-        // Mantém sincronizados os pesos da Lente Universal MRT para o pipeline de 4 targets
         _ = makeUniversalLensUniforms(viewProj: viewProj)
 
-        // 4d. Gota-Mãe Heptacamada (C1–C7) + Dock Líquido ancorados na base ao alcance do polegar
+        // 4e. Gota-Mãe Heptacamada (C1–C7) + Dock Líquido na base ao alcance do polegar
         if let dropPipe = motherDropPipeline {
             var dropUniforms = orchestrator.makeMotherDropGPUUniforms(
                 viewportSize: viewportSize,
@@ -348,7 +417,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    // MARK: - Compilação dos 4 shaders do MetalShaderCatalog + Passthrough YCbCr
+    // MARK: - Compilação dos 5 shaders do MetalShaderCatalog + Passthrough YCbCr
 
     private func compilePipelines(pixelFormat: MTLPixelFormat) {
         // 0. Passthrough YCbCr
@@ -362,7 +431,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             cameraPipeline = try? device.makeRenderPipelineState(descriptor: desc)
         }
 
-        // 1. Splat2D3D4D.metal (Compute + Render)
+        // 1. Splat2D3D4D.metal
         if let splatLib = try? MetalShaderCatalog.makeLibrary(
             device: device,
             named: MetalShaderCatalog.splat2D3D4DName
@@ -380,7 +449,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             }
         }
 
-        // 2. MotherDropSDF.metal (Gota-Mãe C1–C7 + Dock Líquido)
+        // 2. MotherDropSDF.metal
         if let dropLib = try? MetalShaderCatalog.makeLibrary(
             device: device,
             named: MetalShaderCatalog.motherDropSDFName
@@ -394,13 +463,13 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             )
         }
 
-        // 3. UniversalLensMRT.metal (biblioteca 4-MRT carregada do catálogo)
+        // 3. UniversalLensMRT.metal
         universalLensMRTLibrary = try? MetalShaderCatalog.makeLibrary(
             device: device,
             named: MetalShaderCatalog.universalLensMRTName
         )
 
-        // 4. PowersOfTenZoom.metal (escala contínua 10^-9 m a 10^+11 m)
+        // 4. PowersOfTenZoom.metal
         if let zoomLib = try? MetalShaderCatalog.makeLibrary(
             device: device,
             named: MetalShaderCatalog.powersOfTenZoomName
@@ -412,6 +481,29 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
                 fragment: fFn,
                 pixelFormat: pixelFormat
             )
+        }
+
+        // 5. MagneticPlatensAndAnchors.metal (CB-01..CB-06 Sellmeier + Beacons Second Brain)
+        if let platenLib = try? MetalShaderCatalog.makeLibrary(
+            device: device,
+            named: MetalShaderCatalog.magneticPlatensAndAnchorsName
+        ) {
+            if let pv = platenLib.makeFunction(name: "magnetic_platen_vertex"),
+               let pf = platenLib.makeFunction(name: "magnetic_platen_fragment") {
+                platenRenderPipeline = makeAlphaBlendedPipeline(
+                    vertex: pv,
+                    fragment: pf,
+                    pixelFormat: pixelFormat
+                )
+            }
+            if let av = platenLib.makeFunction(name: "brain_anchor_vertex"),
+               let af = platenLib.makeFunction(name: "brain_anchor_fragment") {
+                anchorRenderPipeline = makeAlphaBlendedPipeline(
+                    vertex: av,
+                    fragment: af,
+                    pixelFormat: pixelFormat
+                )
+            }
         }
     }
 
@@ -496,7 +588,6 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
         )
     }
 
-    /// Extrai os 6 planos do frustum (Gribb-Hartmann) diretamente da matriz `viewProj`.
     private static func extractFrustumPlanes(from m: simd_float4x4) -> (
         SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
         SIMD4<Float>, SIMD4<Float>, SIMD4<Float>
@@ -512,12 +603,12 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
         }
 
         return (
-            normalizePlane(row3 + row0), // Left
-            normalizePlane(row3 - row0), // Right
-            normalizePlane(row3 + row1), // Bottom
-            normalizePlane(row3 - row1), // Top
-            normalizePlane(row2),        // Near (Metal z in [0, 1])
-            normalizePlane(row3 - row2)  // Far
+            normalizePlane(row3 + row0),
+            normalizePlane(row3 - row0),
+            normalizePlane(row3 + row1),
+            normalizePlane(row3 - row1),
+            normalizePlane(row2),
+            normalizePlane(row3 - row2)
         )
     }
 }

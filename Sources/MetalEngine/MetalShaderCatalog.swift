@@ -9,13 +9,15 @@ public enum MetalShaderCatalog: Sendable {
     public static let motherDropSDFName = "MotherDropSDF"
     public static let universalLensMRTName = "UniversalLensMRT"
     public static let powersOfTenZoomName = "PowersOfTenZoom"
+    public static let magneticPlatensAndAnchorsName = "MagneticPlatensAndAnchors"
 
     public static var requiredShaderNames: [String] {
         [
             splat2D3D4DName,
             motherDropSDFName,
             universalLensMRTName,
-            powersOfTenZoomName
+            powersOfTenZoomName,
+            magneticPlatensAndAnchorsName
         ]
     }
 

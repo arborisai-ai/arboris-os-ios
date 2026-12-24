@@ -37,9 +37,9 @@ public struct MotherDropGPUUniforms {
 }
 
 /// Orquestrador de sessão espacial em 120 FPS (Genlock) conectando ARKit LiDAR, `MetalLiveRenderer`
-/// (Heap Zero), Gota-Mãe ST0–ST8, Painéis CB-01..CB-06, IntentRouter, Lente Universal MRT,
-/// Powers of Ten, Bússola J2000, Second Brain, Pesquisa MCP ao vivo, CloudSync Fase 1,
-/// StoreKitGate 3D, Voz Full-Duplex (`VoiceIntentBridge`) e Exportação `.GSDX` + BOM (`GSDXShareCoordinator`).
+/// (Heap Zero), `VisionCoreMLBridge` (Neural Engine <= 2 Hz offline), Gota-Mãe ST0–ST8,
+/// Painéis CB-01..CB-06, IntentRouter, Lente Universal MRT, Powers of Ten, Bússola J2000,
+/// Second Brain, Pesquisa MCP ao vivo, CloudSync Fase 1, StoreKitGate 3D, Voz Full-Duplex e Exportação `.GSDX`.
 @MainActor
 public final class SpatialSessionOrchestrator: NSObject {
     public static let targetGenlockFPS: Int = 120
@@ -53,6 +53,7 @@ public final class SpatialSessionOrchestrator: NSObject {
     public private(set) var lastPersistedGSDXURL: URL?
     public private(set) var latestResolvedIntent: ResolvedIntent
     public private(set) var latestResearchResult: ResearchResult?
+    public private(set) var latestVisualClassification: VisualClassificationResult?
     public private(set) var currentTruthmodeConfidence: Float = 0.98
 
     // Interface Espacial 0% HUD 2D
@@ -83,6 +84,10 @@ public final class SpatialSessionOrchestrator: NSObject {
 
     #if canImport(Speech) && canImport(AVFoundation)
     public let voiceBridge: VoiceIntentBridge
+    #endif
+
+    #if canImport(Vision) && canImport(CoreVideo)
+    public nonisolated let visionBridge = VisionCoreMLBridge()
     #endif
 
     #if canImport(UIKit)
@@ -224,6 +229,35 @@ public final class SpatialSessionOrchestrator: NSObject {
         )
     }
 
+    // MARK: - Percepção Visual On-Device (Neural Engine <= 2 Hz)
+
+    /// Integra a classificação visual offline ao `IntentRouter` sob corte estrito `#TRUTHMODE`.
+    /// Nunca persiste rótulo definitivo automaticamente no `SecondBrainStore` quando `truthmodeVerified == false`.
+    public func handleVisualClassification(_ result: VisualClassificationResult) {
+        latestVisualClassification = result
+
+        // Em repouso ST0 ou Silêncio Zen ST4, não força materialização de painéis (Zero-WIMP estrito)
+        guard motherDropController.state != .st0Quiescent,
+              motherDropController.state != .st4ZenSilence else {
+            return
+        }
+
+        let visionSignal = VisionSignal(
+            focusedObjectLabel: result.rawIdentifier,
+            confidence: result.confidence
+        )
+        let resolved = intentRouter.route(
+            vision: visionSignal,
+            thumb: ThumbSignal(controller: motherDropController)
+        )
+        latestResolvedIntent = resolved
+
+        // Aplica lente recomendada apenas quando a classificação passa no corte #TRUTHMODE (>= 0.70)
+        if result.truthmodeVerified {
+            _ = try? lensEngine.select(lens: result.recommendedLens)
+        }
+    }
+
     // MARK: - Gestos reais na Zona do Polegar (com Barge-In imediato na Voz — 0% HUD 2D)
 
     public func handleThumbProximity(normalizedBottomUp point: SIMD2<Float>) {
@@ -232,8 +266,6 @@ public final class SpatialSessionOrchestrator: NSObject {
         applyMotherDropEvent(.hoverOrTouchProximity)
     }
 
-    /// Toque simples na Gota-Mãe -> ST2 Menu Radial (ou encerra ST7 Ultra-Scan gravando `.GSDX`,
-    /// ou aciona exportação `.GSDX` + BOM quando `CB-06` estiver ativo).
     public func handleThumbSingleTap(normalizedBottomUp point: SIMD2<Float>) {
         interruptVoiceIfActive()
         if motherDropController.state == .st7UltraScan {
@@ -253,7 +285,6 @@ public final class SpatialSessionOrchestrator: NSObject {
         }
     }
 
-    /// Duplo toque na Gota-Mãe -> ST3 Bússola Celestial J2000 / Metrologia.
     public func handleThumbDoubleTap(normalizedBottomUp point: SIMD2<Float>) {
         interruptVoiceIfActive()
         guard isNearMotherDrop(point) else { return }
@@ -263,7 +294,6 @@ public final class SpatialSessionOrchestrator: NSObject {
         applyMotherDropEvent(.doubleTap)
     }
 
-    /// Toque longo na zona do polegar -> inicia ou encerra ST7 Ultra-Scan LiDAR.
     public func handleThumbLongPressUltraScan(normalizedBottomUp point: SIMD2<Float>) {
         interruptVoiceIfActive()
         guard isNearMotherDrop(point) else {
@@ -280,7 +310,6 @@ public final class SpatialSessionOrchestrator: NSObject {
         applyMotherDropEvent(.startUltraScan)
     }
 
-    /// Pinça -> Zoom Infinito *Powers of Ten* (`10^-9 m` a `10^+11 m`).
     public func handleScalePinch(deltaDecades: Float) {
         interruptVoiceIfActive()
         let decision = storeKitGate.evaluateAccess(to: .powersOfTenFull)
@@ -304,10 +333,12 @@ public final class SpatialSessionOrchestrator: NSObject {
 
     // MARK: - Voz Full-Duplex -> IntentRouter -> MCP / Exportação
 
-    /// Recebe transcrição em tempo real do `VoiceIntentBridge`, funde no `IntentRouter`,
-    /// aciona `MagneticPlatenSystem`, `UniversalLensEngine`, pesquisa MCP ou exportação `.GSDX` + BOM.
     public func handleVoiceTranscript(_ transcript: String, confidence: Float, isFinal: Bool) {
+        let visionCue: VisionSignal? = latestVisualClassification.map {
+            VisionSignal(focusedObjectLabel: $0.rawIdentifier, confidence: $0.confidence)
+        }
         let resolved = intentRouter.route(
+            vision: visionCue,
             voice: VoiceSignal(transcript: transcript, confidence: confidence),
             thumb: ThumbSignal(controller: motherDropController)
         )
@@ -345,7 +376,6 @@ public final class SpatialSessionOrchestrator: NSObject {
         }
     }
 
-    /// Aciona o Share Sheet nativo (`UIActivityViewController`) validando `CRC-64/XZ` + gerando BOM `.csv`.
     public func shareLatestVerifiedGSDX() {
         #if canImport(UIKit)
         guard let url = lastPersistedGSDXURL else { return }
@@ -354,27 +384,30 @@ public final class SpatialSessionOrchestrator: NSObject {
     }
 
     /// Encerra ST7 Ultra-Scan, persiste `.GSDX v10-OMNI` em `Documents/`, valida `CRC-64/XZ`
-    /// via `GSDXOmniReader` e indexa automaticamente no `SecondBrainStore`.
+    /// e indexa no `SecondBrainStore` (só usa rótulo visual automático se `truthmodeVerified == true`).
     public func finishUltraScanAndPersistGSDX(
         label: String = "Captura LiDAR Truthmode",
         category: SpatialMemoryCategory = .scenario
     ) {
         let capturedBatch = latestFusionBatch
+        let verifiedVisual = latestVisualClassification.flatMap { $0.truthmodeVerified ? $0 : nil }
         applyMotherDropEvent(.returnToRest)
 
         guard let batch = capturedBatch else { return }
-        let timestampLabel = "\(label) (\(Int(Date().timeIntervalSince1970)))"
+        let resolvedLabel = verifiedVisual.map { "\($0.rawIdentifier) (\(Int(Date().timeIntervalSince1970)))" }
+            ?? "\(label) (\(Int(Date().timeIntervalSince1970)))"
+        let resolvedCategory = verifiedVisual?.mappedCategory ?? category
+
         Task { [weak self] in
             guard let self else { return }
             _ = try? await self.persistGSDXCapture(
                 batch: batch,
-                label: timestampLabel,
-                category: category
+                label: resolvedLabel,
+                category: resolvedCategory
             )
         }
     }
 
-    /// Grava `.GSDX v10-OMNI` real em `Documents/`, valida leitura `mmap` + `CRC-64/XZ` e indexa no Second Brain.
     public func persistGSDXCapture(
         batch: LiDARFusionBatch,
         label: String,
@@ -481,10 +514,19 @@ public final class SpatialSessionOrchestrator: NSObject {
 
 #if canImport(ARKit)
 extension SpatialSessionOrchestrator: ARSessionDelegate {
-    /// Extrai amostras reais de `sceneDepth` de forma síncrona (Swift 6 Strict Concurrency),
-    /// encaminhando apenas o lote `Sendable` `LiDARFusionBatch` para o ator principal.
+    /// Extrai amostras reais de `sceneDepth` e dispara classificação visual Neural Engine (<= 2 Hz)
+    /// fora da thread principal e sem violar o budget de 8.33 ms do render loop 120 FPS.
     public nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
         _ = session
+
+        #if canImport(Vision) && canImport(CoreVideo)
+        visionBridge.submitFrameIfReady(pixelBuffer: frame.capturedImage) { [weak self] classification in
+            Task { @MainActor [weak self] in
+                self?.handleVisualClassification(classification)
+            }
+        }
+        #endif
+
         let pipeline = LiDARFusionPipeline()
         guard let extracted = try? pipeline.extractSamples(from: frame, stride: 8),
               !extracted.samples.isEmpty,

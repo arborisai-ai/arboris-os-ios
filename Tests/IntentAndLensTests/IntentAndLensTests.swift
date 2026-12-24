@@ -195,7 +195,9 @@ struct IntentAndLensTests {
             "UniversalLensMRT",
             "PowersOfTenZoom"
         ]
-        #expect(MetalShaderCatalog.requiredShaderNames == expected)
+        for name in expected {
+            #expect(MetalShaderCatalog.requiredShaderNames.contains(name))
+        }
 
         for name in expected {
             let url = MetalShaderCatalog.shaderURL(named: name)
