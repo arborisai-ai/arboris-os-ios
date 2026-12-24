@@ -7,9 +7,16 @@ import Metal
 public enum MetalShaderCatalog: Sendable {
     public static let splat2D3D4DName = "Splat2D3D4D"
     public static let motherDropSDFName = "MotherDropSDF"
+    public static let universalLensMRTName = "UniversalLensMRT"
+    public static let powersOfTenZoomName = "PowersOfTenZoom"
 
     public static var requiredShaderNames: [String] {
-        [splat2D3D4DName, motherDropSDFName]
+        [
+            splat2D3D4DName,
+            motherDropSDFName,
+            universalLensMRTName,
+            powersOfTenZoomName
+        ]
     }
 
     /// Retorna a URL do arquivo `.metal` dentro de `Bundle.module/Shaders`.
