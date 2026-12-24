@@ -5,6 +5,7 @@ import UIKit
 import MetalKit
 
 /// Entry point iOS 100% Viewport3D em tela cheia — 0% botões, barras ou overlays 2D.
+/// Conecta `MetalLiveRenderer` (120 FPS), `VoiceIntentBridge` (full-duplex) e `GSDXShareCoordinator`.
 @main
 struct ArborisAppMain: App {
     private let orchestrator = SpatialSessionOrchestrator()
@@ -26,7 +27,7 @@ struct ArborisAppMain: App {
 }
 
 /// Host puro de `MTKView` em tela cheia conectado ao `MetalLiveRenderer` (120 FPS)
-/// e encaminhando gestos da zona do polegar (ST2, ST3, ST7 Ultra-Scan e pinça Powers of Ten).
+/// e encaminhando gestos da zona do polegar (ST2, ST3, ST7 Ultra-Scan, exportação CB-06 e pinça Powers of Ten).
 private struct Viewport3DMetalHost: UIViewRepresentable {
     let orchestrator: SpatialSessionOrchestrator
 

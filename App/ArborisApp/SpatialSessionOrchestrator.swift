@@ -14,6 +14,9 @@ import Metal
 #if canImport(MetalKit)
 import MetalKit
 #endif
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Uniforms binários alinhados ao layout de `MotherDropUniforms` em `MotherDropSDF.metal`.
 public struct MotherDropGPUUniforms {
@@ -35,7 +38,8 @@ public struct MotherDropGPUUniforms {
 
 /// Orquestrador de sessão espacial em 120 FPS (Genlock) conectando ARKit LiDAR, `MetalLiveRenderer`
 /// (Heap Zero), Gota-Mãe ST0–ST8, Painéis CB-01..CB-06, IntentRouter, Lente Universal MRT,
-/// Powers of Ten, Bússola J2000, Second Brain, Pesquisa MCP, CloudSync Fase 1 e StoreKitGate 3D.
+/// Powers of Ten, Bússola J2000, Second Brain, Pesquisa MCP ao vivo, CloudSync Fase 1,
+/// StoreKitGate 3D, Voz Full-Duplex (`VoiceIntentBridge`) e Exportação `.GSDX` + BOM (`GSDXShareCoordinator`).
 @MainActor
 public final class SpatialSessionOrchestrator: NSObject {
     public static let targetGenlockFPS: Int = 120
@@ -44,9 +48,11 @@ public final class SpatialSessionOrchestrator: NSObject {
     // Núcleo de silício & dados
     public let arena: MetalArenaAllocator
     public let lidarPipeline: LiDARFusionPipeline
+    public let bomExporter: GSDXBOMExporter
     public private(set) var latestFusionBatch: LiDARFusionBatch?
     public private(set) var lastPersistedGSDXURL: URL?
     public private(set) var latestResolvedIntent: ResolvedIntent
+    public private(set) var latestResearchResult: ResearchResult?
     public private(set) var currentTruthmodeConfidence: Float = 0.98
 
     // Interface Espacial 0% HUD 2D
@@ -60,9 +66,10 @@ public final class SpatialSessionOrchestrator: NSObject {
     public private(set) var powersOfTenZoom: PowersOfTenZoom
     public let celestialCompass: CelestialCompassJ2000
 
-    // Memória, Pesquisa MCP, Sincronização Fase 1 & Monetização 3D
+    // Memória, Pesquisa MCP ao vivo (APIs abertas $0/mês), Sincronização Fase 1 & Monetização 3D
     public let secondBrain: SecondBrainStore
     public let researchRouter: OfflineFirstResearchRouter
+    public let liveMCPClient: LiveMCPResearchClient
     public let cloudSync: LocalOnlySyncProvider
     public let storeKitGate: StoreKitGate
 
@@ -74,10 +81,19 @@ public final class SpatialSessionOrchestrator: NSObject {
     public private(set) var liveRenderer: MetalLiveRenderer?
     #endif
 
+    #if canImport(Speech) && canImport(AVFoundation)
+    public let voiceBridge: VoiceIntentBridge
+    #endif
+
+    #if canImport(UIKit)
+    public let shareCoordinator: GSDXShareCoordinator
+    #endif
+
     public override init() {
         self.arena = (try? MetalArenaAllocator(capacityBytes: Self.defaultArenaCapacityBytes))
             ?? (try! MetalArenaAllocator(capacityBytes: 65_536))
         self.lidarPipeline = LiDARFusionPipeline()
+        self.bomExporter = GSDXBOMExporter()
         self.motherDropController = MotherDropController(handedness: .center, truthmodeU95Mm: 0.5)
         self.platenSystem = MagneticPlatenSystem()
         self.haptics = HapticAcousticsEngine()
@@ -90,20 +106,34 @@ public final class SpatialSessionOrchestrator: NSObject {
             ?? FileManager.default.temporaryDirectory
         let indexURL = docsDir.appendingPathComponent("arboris_second_brain.json")
         self.secondBrain = (try? SecondBrainStore(storageURL: indexURL)) ?? (try! SecondBrainStore())
+        self.liveMCPClient = LiveMCPResearchClient(
+            secondBrain: self.secondBrain,
+            transport: URLSessionHTTPTransport(),
+            isOnline: true
+        )
         self.researchRouter = OfflineFirstResearchRouter(
             secondBrain: self.secondBrain,
-            externalProvider: nil,
-            isOnline: false
+            externalProvider: self.liveMCPClient,
+            isOnline: true
         )
         self.cloudSync = LocalOnlySyncProvider()
         self.storeKitGate = StoreKitGate(initialTier: .free)
         self.latestResolvedIntent = self.intentRouter.route(thumb: ThumbSignal(controller: self.motherDropController))
 
+        #if canImport(Speech) && canImport(AVFoundation)
+        self.voiceBridge = VoiceIntentBridge()
+        #endif
+
+        #if canImport(UIKit)
+        self.shareCoordinator = GSDXShareCoordinator()
+        #endif
+
         super.init()
         self.platenSystem.sync(with: self.motherDropController)
+        wireVoiceBridge()
     }
 
-    /// Inicia o pipeline de captura ARKit LiDAR e sincroniza entitlements StoreKit 2.
+    /// Inicia ARKit LiDAR, sincroniza StoreKit 2 e ativa captura de Voz Full-Duplex.
     public func startSession() {
         #if canImport(ARKit)
         arSession.delegate = self
@@ -119,6 +149,10 @@ public final class SpatialSessionOrchestrator: NSObject {
         }
         #endif
 
+        #if canImport(Speech) && canImport(AVFoundation)
+        voiceBridge.requestAuthorizationAndStart()
+        #endif
+
         #if canImport(StoreKit)
         Task { [storeKitGate] in
             _ = await storeKitGate.refreshEntitlementsFromStoreKit()
@@ -129,6 +163,10 @@ public final class SpatialSessionOrchestrator: NSObject {
     public func pauseSession() {
         #if canImport(ARKit)
         arSession.pause()
+        #endif
+        #if canImport(Speech) && canImport(AVFoundation)
+        voiceBridge.stopListening()
+        voiceBridge.interruptForBargeIn()
         #endif
     }
 
@@ -186,20 +224,29 @@ public final class SpatialSessionOrchestrator: NSObject {
         )
     }
 
-    // MARK: - Gestos reais na Zona do Polegar (Gota-Mãe na base — 0% HUD 2D)
+    // MARK: - Gestos reais na Zona do Polegar (com Barge-In imediato na Voz — 0% HUD 2D)
 
     public func handleThumbProximity(normalizedBottomUp point: SIMD2<Float>) {
+        interruptVoiceIfActive()
         guard isNearMotherDrop(point) else { return }
         applyMotherDropEvent(.hoverOrTouchProximity)
     }
 
-    /// Toque simples na Gota-Mãe -> ST2 Menu Radial (ou encerra ST7 Ultra-Scan gravando `.GSDX`).
+    /// Toque simples na Gota-Mãe -> ST2 Menu Radial (ou encerra ST7 Ultra-Scan gravando `.GSDX`,
+    /// ou aciona exportação `.GSDX` + BOM quando `CB-06` estiver ativo).
     public func handleThumbSingleTap(normalizedBottomUp point: SIMD2<Float>) {
+        interruptVoiceIfActive()
         if motherDropController.state == .st7UltraScan {
             finishUltraScanAndPersistGSDX()
             return
         }
         if isNearMotherDrop(point) {
+            if motherDropController.state == .st6ActiveCapsule,
+               platenSystem.materializedIDs.contains(.cb06BuildFabrication),
+               lastPersistedGSDXURL != nil {
+                shareLatestVerifiedGSDX()
+                return
+            }
             applyMotherDropEvent(.singleTap)
         } else if motherDropController.state != .st0Quiescent {
             applyMotherDropEvent(.returnToRest)
@@ -208,6 +255,7 @@ public final class SpatialSessionOrchestrator: NSObject {
 
     /// Duplo toque na Gota-Mãe -> ST3 Bússola Celestial J2000 / Metrologia.
     public func handleThumbDoubleTap(normalizedBottomUp point: SIMD2<Float>) {
+        interruptVoiceIfActive()
         guard isNearMotherDrop(point) else { return }
         if motherDropController.state == .st7UltraScan {
             finishUltraScanAndPersistGSDX()
@@ -216,9 +264,8 @@ public final class SpatialSessionOrchestrator: NSObject {
     }
 
     /// Toque longo na zona do polegar -> inicia ou encerra ST7 Ultra-Scan LiDAR.
-    /// Ao encerrar ST7, grava o `.GSDX v10-OMNI` em `Documents/`, valida via `GSDXOmniReader`
-    /// e indexa automaticamente no `SecondBrainStore`.
     public func handleThumbLongPressUltraScan(normalizedBottomUp point: SIMD2<Float>) {
+        interruptVoiceIfActive()
         guard isNearMotherDrop(point) else {
             applyMotherDropEvent(.holdZen)
             return
@@ -227,7 +274,6 @@ public final class SpatialSessionOrchestrator: NSObject {
             finishUltraScanAndPersistGSDX()
             return
         }
-        // Respeita o grafo estrito da FSM ST0–ST8 despertando ST0/ST4 -> ST1 antes de ST7
         if motherDropController.state == .st0Quiescent || motherDropController.state == .st4ZenSilence {
             applyMotherDropEvent(.hoverOrTouchProximity)
         }
@@ -236,6 +282,7 @@ public final class SpatialSessionOrchestrator: NSObject {
 
     /// Pinça -> Zoom Infinito *Powers of Ten* (`10^-9 m` a `10^+11 m`).
     public func handleScalePinch(deltaDecades: Float) {
+        interruptVoiceIfActive()
         let decision = storeKitGate.evaluateAccess(to: .powersOfTenFull)
         if case .requiresDiegeticUpgrade = decision {
             if motherDropController.state == .st0Quiescent || motherDropController.state == .st4ZenSilence {
@@ -253,6 +300,57 @@ public final class SpatialSessionOrchestrator: NSObject {
             }
             applyMotherDropEvent(.enterPowersOfTen(scaleExponentM: state.scaleExponentM))
         }
+    }
+
+    // MARK: - Voz Full-Duplex -> IntentRouter -> MCP / Exportação
+
+    /// Recebe transcrição em tempo real do `VoiceIntentBridge`, funde no `IntentRouter`,
+    /// aciona `MagneticPlatenSystem`, `UniversalLensEngine`, pesquisa MCP ou exportação `.GSDX` + BOM.
+    public func handleVoiceTranscript(_ transcript: String, confidence: Float, isFinal: Bool) {
+        let resolved = intentRouter.route(
+            voice: VoiceSignal(transcript: transcript, confidence: confidence),
+            thumb: ThumbSignal(controller: motherDropController)
+        )
+        latestResolvedIntent = resolved
+        applyLensRecommendation(resolved.lensRecommendation)
+
+        if resolved.spatialIntent != .none {
+            if motherDropController.state == .st0Quiescent || motherDropController.state == .st4ZenSilence {
+                applyMotherDropEvent(.hoverOrTouchProximity)
+            }
+            if motherDropController.state != .st6ActiveCapsule {
+                applyMotherDropEvent(.activateCapsule(resolved.spatialIntent))
+            }
+            platenSystem.sync(with: motherDropController, overrideIntent: resolved.spatialIntent)
+        }
+
+        guard isFinal else { return }
+
+        let lower = transcript.lowercased()
+        if lower.contains("exportar") || lower.contains("compartilhar") || lower.contains("share") {
+            shareLatestVerifiedGSDX()
+            return
+        }
+
+        if resolved.kind == .research || resolved.kind == .identify {
+            let query = ResearchQuery(text: transcript)
+            let mcpClient = liveMCPClient
+            Task { [weak self] in
+                guard let self else { return }
+                if let result = try? await mcpClient.execute(query: query) {
+                    self.latestResearchResult = result
+                    self.speakResearchResponse(result)
+                }
+            }
+        }
+    }
+
+    /// Aciona o Share Sheet nativo (`UIActivityViewController`) validando `CRC-64/XZ` + gerando BOM `.csv`.
+    public func shareLatestVerifiedGSDX() {
+        #if canImport(UIKit)
+        guard let url = lastPersistedGSDXURL else { return }
+        _ = try? shareCoordinator.presentNativeShareSheet(for: url)
+        #endif
     }
 
     /// Encerra ST7 Ultra-Scan, persiste `.GSDX v10-OMNI` em `Documents/`, valida `CRC-64/XZ`
@@ -292,7 +390,6 @@ public final class SpatialSessionOrchestrator: NSObject {
             scaleExponentM: powersOfTenZoom.currentState.scaleExponentM
         )
 
-        // Validação imediata pós-gravação (mmap + integridade CRC-64/XZ)
         let verifiedDoc = try GSDXOmniReader().read(from: fileURL)
         let anchor = verifiedDoc.splats.first.map {
             SIMD3<Float>($0.pos_xyz.0, $0.pos_xyz.1, $0.pos_xyz.2)
@@ -317,6 +414,45 @@ public final class SpatialSessionOrchestrator: NSObject {
     }
 
     // MARK: - Internos
+
+    private func wireVoiceBridge() {
+        #if canImport(Speech) && canImport(AVFoundation)
+        voiceBridge.onTranscript = { [weak self] transcript, confidence, isFinal in
+            self?.handleVoiceTranscript(transcript, confidence: confidence, isFinal: isFinal)
+        }
+        #endif
+    }
+
+    private func interruptVoiceIfActive() {
+        #if canImport(Speech) && canImport(AVFoundation)
+        voiceBridge.interruptForBargeIn()
+        #endif
+    }
+
+    private func speakResearchResponse(_ result: ResearchResult) {
+        #if canImport(Speech) && canImport(AVFoundation)
+        if result.truthmodeVerified {
+            voiceBridge.speakShortResponse(result.summary)
+        } else {
+            voiceBridge.speakShortResponse("Sem confirmação verificada offline no momento.")
+        }
+        #else
+        _ = result
+        #endif
+    }
+
+    private func applyLensRecommendation(_ recommendation: LensRecommendation) {
+        switch recommendation {
+        case .none:
+            break
+        case .select(let capability):
+            _ = try? lensEngine.select(lens: capability)
+        case .blend(let weights):
+            _ = try? lensEngine.blend(weights: weights)
+        case .setPowersOfTen(let exponent), .coupleCelestialCompass(let exponent):
+            _ = try? powersOfTenZoom.setScale(exponentM: exponent, confidence: currentTruthmodeConfidence)
+        }
+    }
 
     private func isNearMotherDrop(_ normalizedBottomUp: SIMD2<Float>) -> Bool {
         let anchor = motherDropController.thumbAnchor
