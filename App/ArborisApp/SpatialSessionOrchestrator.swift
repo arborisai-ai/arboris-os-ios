@@ -56,10 +56,16 @@ public final class SpatialSessionOrchestrator: NSObject {
     public private(set) var latestVisualClassification: VisualClassificationResult?
     public private(set) var currentTruthmodeConfidence: Float = 0.98
 
-    // Interface Espacial 0% HUD 2D
+    // Interface Espacial 0% HUD 2D + Seleção Raycast 3D
     public private(set) var motherDropController: MotherDropController
     public private(set) var platenSystem: MagneticPlatenSystem
+    public private(set) var selectedPlatenID: PlatenID?
+    public private(set) var selectedAnchorID: UUID?
     public let haptics: HapticAcousticsEngine
+
+    private var latestInverseViewProjection: SpatialMatrix4x4 = .identity
+    private var latestCameraWorldPosition: SIMD3<Float> = .zero
+    private var lensCycleIndex: Int = 0
 
     // Cognição, Lente Universal & Escala Infinita
     public let intentRouter: IntentRouter
@@ -189,6 +195,14 @@ public final class SpatialSessionOrchestrator: NSObject {
 
     // MARK: - Ciclo 120 FPS & Telemetria Truthmode
 
+    public func updateLiveCameraFrame(
+        inverseViewProjection: SpatialMatrix4x4,
+        cameraWorldPosition: SIMD3<Float>
+    ) {
+        latestInverseViewProjection = inverseViewProjection
+        latestCameraWorldPosition = cameraWorldPosition
+    }
+
     public func stepSpatialSimulation(deltaTime: Float) {
         platenSystem.sync(
             with: motherDropController,
@@ -232,11 +246,9 @@ public final class SpatialSessionOrchestrator: NSObject {
     // MARK: - Percepção Visual On-Device (Neural Engine <= 2 Hz)
 
     /// Integra a classificação visual offline ao `IntentRouter` sob corte estrito `#TRUTHMODE`.
-    /// Nunca persiste rótulo definitivo automaticamente no `SecondBrainStore` quando `truthmodeVerified == false`.
     public func handleVisualClassification(_ result: VisualClassificationResult) {
         latestVisualClassification = result
 
-        // Em repouso ST0 ou Silêncio Zen ST4, não força materialização de painéis (Zero-WIMP estrito)
         guard motherDropController.state != .st0Quiescent,
               motherDropController.state != .st4ZenSilence else {
             return
@@ -252,13 +264,12 @@ public final class SpatialSessionOrchestrator: NSObject {
         )
         latestResolvedIntent = resolved
 
-        // Aplica lente recomendada apenas quando a classificação passa no corte #TRUTHMODE (>= 0.70)
         if result.truthmodeVerified {
             _ = try? lensEngine.select(lens: result.recommendedLens)
         }
     }
 
-    // MARK: - Gestos reais na Zona do Polegar (com Barge-In imediato na Voz — 0% HUD 2D)
+    // MARK: - Gestos reais na Zona do Polegar & Raycast 3D Direto (0% HUD 2D)
 
     public func handleThumbProximity(normalizedBottomUp point: SIMD2<Float>) {
         interruptVoiceIfActive()
@@ -266,23 +277,130 @@ public final class SpatialSessionOrchestrator: NSObject {
         applyMotherDropEvent(.hoverOrTouchProximity)
     }
 
+    /// Toques na zona do polegar controlam exclusivamente a Gota-Mãe;
+    /// toques fora da zona do polegar disparam `SpatialRaycaster.pick(...)` sobre CB-01..CB-06 e âncoras 3D.
     public func handleThumbSingleTap(normalizedBottomUp point: SIMD2<Float>) {
         interruptVoiceIfActive()
-        if motherDropController.state == .st7UltraScan {
-            finishUltraScanAndPersistGSDX()
-            return
-        }
         if isNearMotherDrop(point) {
-            if motherDropController.state == .st6ActiveCapsule,
-               platenSystem.materializedIDs.contains(.cb06BuildFabrication),
-               lastPersistedGSDXURL != nil {
-                shareLatestVerifiedGSDX()
+            if motherDropController.state == .st7UltraScan {
+                finishUltraScanAndPersistGSDX()
                 return
             }
             applyMotherDropEvent(.singleTap)
-        } else if motherDropController.state != .st0Quiescent {
-            applyMotherDropEvent(.returnToRest)
+            return
         }
+
+        handleSpatialRaycastTap(normalizedBottomUp: point)
+    }
+
+    /// Executa Raycast 3D sobre os painéis curvos `CB-01..CB-06` e âncoras próximas do `SecondBrainStore`.
+    @discardableResult
+    public func handleSpatialRaycastTap(normalizedBottomUp point: SIMD2<Float>) -> SpatialHitResult {
+        let ray = SpatialRaycaster.unproject(
+            normalizedPoint: point,
+            inverseViewProjection: latestInverseViewProjection
+        )
+        let nearbyAnchors = secondBrain
+            .search(near: latestCameraWorldPosition, maxRadiusMeters: 25.0)
+            .map { SpatialAnchorTarget(id: $0.id, worldPosition: $0.anchorXYZ.simd) }
+
+        let hit = SpatialRaycaster.pick(
+            ray: ray,
+            motherDropState: motherDropController.state,
+            activePlatens: platenSystem.materializedPlatens,
+            anchors: nearbyAnchors
+        )
+
+        switch hit {
+        case .platen(let platenID, _):
+            selectedPlatenID = platenID
+            selectedAnchorID = nil
+            dispatchPlatenAction(platenID)
+
+        case .brainAnchor(let nodeID, _):
+            selectedAnchorID = nodeID
+            selectedPlatenID = nil
+            haptics.play(.radialMenuBloom)
+            if let node = secondBrain.node(id: nodeID) {
+                let query = ResearchQuery(text: node.label, category: node.category)
+                let mcpClient = liveMCPClient
+                Task { [weak self] in
+                    guard let self else { return }
+                    if let result = try? await mcpClient.execute(query: query) {
+                        self.latestResearchResult = result
+                        self.speakResearchResponse(result)
+                    }
+                }
+            }
+
+        case .none:
+            selectedPlatenID = nil
+            selectedAnchorID = nil
+            if motherDropController.state != .st0Quiescent {
+                applyMotherDropEvent(.returnToRest)
+            }
+        }
+
+        return hit
+    }
+
+    private func dispatchPlatenAction(_ platenID: PlatenID) {
+        switch platenID {
+        case .cb01CaptureTruthmode:
+            haptics.play(.metrologyCompass)
+            let u95 = String(format: "%.2f", Double(motherDropController.truthmodeU95Mm))
+            let stateMsg = currentTruthmodeConfidence >= 0.95 ? "determinístico" : "envelope probabilístico"
+            speakShortCue("Incerteza LiDAR U95 de \(u95) milímetros, modo \(stateMsg).")
+
+        case .cb02MetrologyBOM:
+            haptics.play(.radialMenuBloom)
+            cycleUniversalLensRecipe()
+
+        case .cb03UniversalLens:
+            haptics.play(.powersOfTenDetent)
+            cycleUniversalLensRecipe()
+            if let nextZoom = try? powersOfTenZoom.zoom(
+                byDeltaDecades: 1.0,
+                confidence: currentTruthmodeConfidence
+            ) {
+                _ = try? motherDropController.handle(.enterPowersOfTen(scaleExponentM: nextZoom.scaleExponentM))
+            }
+
+        case .cb04ResearchKnowledge, .cb05SecondBrainGraph:
+            haptics.play(.radialMenuBloom)
+
+        case .cb06BuildFabrication:
+            haptics.play(.lidarUltraScan)
+            switch storeKitGate.evaluateAccess(to: .parametricBOM) {
+            case .granted:
+                shareLatestVerifiedGSDX()
+            case .requiresDiegeticUpgrade:
+                // 0% paywall 2D: sinalização diegética 3D no painel CB-06 + voz curta
+                speakShortCue("Exportação BOM paramétrica disponível no plano Pro via controle espacial CB-06.")
+            }
+        }
+    }
+
+    private func cycleUniversalLensRecipe() {
+        lensCycleIndex = (lensCycleIndex + 1) % 4
+        switch lensCycleIndex {
+        case 0:
+            _ = try? lensEngine.select(lens: .ndtCAD)
+        case 1:
+            _ = try? lensEngine.blend(weights: [.botanySoil: 0.6, .emThermal: 0.4])
+        case 2:
+            _ = try? lensEngine.select(lens: .mineralogy)
+        default:
+            _ = try? lensEngine.select(lens: .emThermal)
+        }
+    }
+
+    private func speakShortCue(_ text: String) {
+        #if canImport(Speech) && canImport(AVFoundation)
+        voiceBridge.speakShortResponse(text)
+        #else
+        _ = text
+        #endif
     }
 
     public func handleThumbDoubleTap(normalizedBottomUp point: SIMD2<Float>) {

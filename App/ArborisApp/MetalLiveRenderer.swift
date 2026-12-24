@@ -153,6 +153,9 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
     private var lastFrameUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var viewportSize: SIMD2<Float> = SIMD2<Float>(1290, 2796)
     private var previousVisibleSplatCount: Int = 0
+    /// Seleção ativa de Raycast 3D (value types, zero alocação por frame).
+    public private(set) var selectedPlatenID: PlatenID?
+    public private(set) var selectedAnchorID: UUID?
 
     public init?(orchestrator: SpatialSessionOrchestrator, mtkView: MTKView) {
         guard let device = mtkView.device ?? MTLCreateSystemDefaultDevice(),
@@ -209,6 +212,8 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
         let elapsed = Float(now - startUptime)
 
         orchestrator.stepSpatialSimulation(deltaTime: dt)
+        selectedPlatenID = orchestrator.selectedPlatenID
+        selectedAnchorID = orchestrator.selectedAnchorID
 
         // 2. Consome ARFrame real (capturedImage + sceneDepth) e alimenta LiDARFusionPipeline.fuseIntoArena
         let currentFrame = orchestrator.latestARFrame()
@@ -229,6 +234,12 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             viewProj = simd_mul(proj, viewMatrix)
             let camCol3 = frame.camera.transform.columns.3
             cameraWorldPos = SIMD3<Float>(camCol3.x, camCol3.y, camCol3.z)
+
+            let invVP = SpatialMatrix4x4(simd_inverse(viewProj))
+            orchestrator.updateLiveCameraFrame(
+                inverseViewProjection: invVP,
+                cameraWorldPosition: cameraWorldPos
+            )
 
             if let extracted = try? orchestrator.lidarPipeline.extractSamples(from: frame, stride: 12),
                !extracted.samples.isEmpty {
@@ -256,9 +267,10 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
         }
 
         // 2b. Empacota na mesma MetalArenaAllocator (Heap Zero):
-        //     painéis CB-01..CB-06 ativos, âncoras próximas do SecondBrainStore e texto 3D diegético (0 em ST0/ST4)
+        //     painéis CB-01..CB-06 ativos (com destaque no selecionado), âncoras próximas e texto 3D diegético
         let packedPlatens = try? SpatialScenePacker.packActivePlatens(
             from: orchestrator.platenSystem,
+            selectedPlatenID: selectedPlatenID,
             into: orchestrator.arena
         )
         let packedAnchors = try? SpatialScenePacker.packNearbyAnchors(
@@ -266,6 +278,7 @@ public final class MetalLiveRenderer: NSObject, MTKViewDelegate {
             near: cameraWorldPos,
             maxRadiusMeters: 25.0,
             maxCount: 128,
+            selectedAnchorID: selectedAnchorID,
             into: orchestrator.arena
         )
         let zoomState = orchestrator.powersOfTenZoom.currentState

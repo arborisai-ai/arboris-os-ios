@@ -56,9 +56,11 @@ public struct DiegeticTelemetrySnapshot: Sendable, Equatable {
 /// diretamente na `MetalArenaAllocator`.
 public enum SpatialScenePacker: Sendable {
     /// Empacota exclusivamente os painéis materializados (`0` instâncias em `ST0`/`ST4`)
-    /// diretamente na `MetalArenaAllocator` alinhada em 64 B (múltiplo de 16 B).
+    /// diretamente na `MetalArenaAllocator` alinhada em 64 B (múltiplo de 16 B),
+    /// aplicando destaque bioluminescente sutil quando `selectedPlatenID` corresponder ao painel.
     public static func packActivePlatens(
         from system: MagneticPlatenSystem,
+        selectedPlatenID: PlatenID? = nil,
         into arena: MetalArenaAllocator
     ) throws -> PackedArenaSlice<PlatenRenderInstanceGPU>? {
         let active = system.materializedPlatens
@@ -69,6 +71,18 @@ public enum SpatialScenePacker: Sendable {
         let dst = try arena.allocate(count: active.count, as: PlatenRenderInstanceGPU.self)
         for (idx, platen) in active.enumerated() {
             let platenOrdinal = Self.ordinalIndex(for: platen.id)
+            let isSelected = (platen.id == selectedPlatenID)
+            let baseColor = PlatenRenderInstanceGPU.borderColor(forPlatenIndex: platenOrdinal)
+            let borderColor = isSelected
+                ? SIMD4<Float>(
+                    min(1.0, baseColor.x * 1.25 + 0.12),
+                    min(1.0, baseColor.y * 1.25 + 0.12),
+                    min(1.0, baseColor.z * 1.25 + 0.12),
+                    1.0
+                )
+                : baseColor
+            let attraction = isSelected ? 1.0 : platen.magneticAttractionStrength
+
             dst[idx] = PlatenRenderInstanceGPU(
                 worldPosAndRadius: SIMD4<Float>(
                     platen.worldPosition.x,
@@ -79,10 +93,10 @@ public enum SpatialScenePacker: Sendable {
                 anglesAndAttraction: SIMD4<Float>(
                     platen.azimuthRadians,
                     platen.elevationRadians,
-                    platen.magneticAttractionStrength,
+                    attraction,
                     Float(platenOrdinal)
                 ),
-                borderColorAlpha: PlatenRenderInstanceGPU.borderColor(forPlatenIndex: platenOrdinal)
+                borderColorAlpha: borderColor
             )
         }
 
@@ -90,12 +104,14 @@ public enum SpatialScenePacker: Sendable {
         return PackedArenaSlice(buffer: dst, byteOffset: offset)
     }
 
-    /// Empacota as âncoras 3D próximas do `SecondBrainStore` diretamente na `MetalArenaAllocator`.
+    /// Empacota as âncoras 3D próximas do `SecondBrainStore` diretamente na `MetalArenaAllocator`,
+    /// aplicando destaque visual sutil quando `selectedAnchorID` corresponder à âncora.
     public static func packNearbyAnchors(
         from store: SecondBrainStore,
         near origin: SIMD3<Float>,
         maxRadiusMeters: Float = 25.0,
         maxCount: Int = 128,
+        selectedAnchorID: UUID? = nil,
         into arena: MetalArenaAllocator
     ) throws -> PackedArenaSlice<BrainAnchorGPU>? {
         let nearby = store.search(near: origin, maxRadiusMeters: maxRadiusMeters)
@@ -108,14 +124,25 @@ public enum SpatialScenePacker: Sendable {
         for idx in 0..<count {
             let node = nearby[idx]
             let catCode = Self.categoryCode(for: node.category)
+            let isSelected = (node.id == selectedAnchorID)
+            let baseColor = BrainAnchorGPU.colorAndCode(forCategoryCode: catCode)
+            let colorAndCode = isSelected
+                ? SIMD4<Float>(
+                    min(1.0, baseColor.x * 1.25 + 0.15),
+                    min(1.0, baseColor.y * 1.25 + 0.15),
+                    min(1.0, baseColor.z * 1.25 + 0.15),
+                    baseColor.w
+                )
+                : baseColor
+
             dst[idx] = BrainAnchorGPU(
                 worldPosAndConfidence: SIMD4<Float>(
                     node.anchorXYZ.x,
                     node.anchorXYZ.y,
                     node.anchorXYZ.z,
-                    1.0
+                    isSelected ? 1.0 : 0.78
                 ),
-                categoryColorAndCode: BrainAnchorGPU.colorAndCode(forCategoryCode: catCode)
+                categoryColorAndCode: colorAndCode
             )
         }
 

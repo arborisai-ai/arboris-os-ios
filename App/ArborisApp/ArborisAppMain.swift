@@ -26,8 +26,9 @@ struct ArborisAppMain: App {
     }
 }
 
-/// Host puro de `MTKView` em tela cheia conectado ao `MetalLiveRenderer` (120 FPS)
-/// e encaminhando gestos da zona do polegar (ST2, ST3, ST7 Ultra-Scan, exportação CB-06 e pinça Powers of Ten).
+/// Host puro de `MTKView` em tela cheia conectado ao `MetalLiveRenderer` (120 FPS):
+/// toques na zona do polegar dirigem exclusivamente a Gota-Mãe (`MotherDropController`),
+/// e toques fora da zona do polegar disparam `SpatialRaycaster` sobre `CB-01..CB-06` e âncoras 3D.
 private struct Viewport3DMetalHost: UIViewRepresentable {
     let orchestrator: SpatialSessionOrchestrator
 
