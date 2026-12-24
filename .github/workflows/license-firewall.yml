@@ -1,0 +1,32 @@
+name: Arboris AI OS — Clean-Room & Zero-WIMP License Firewall
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  license-and-zero-wimp-firewall:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Audit Clean-Room License & Prohibited Formats in Sources/
+        run: |
+          set -euo pipefail
+          if grep -RInE '(\b(A|L)?GPL\b|INRIA|\.fbx)' Sources/; then
+            echo "::error::Clean-Room Firewall Violation: prohibited license/INRIA/.fbx reference found in Sources/."
+            exit 1
+          fi
+          echo "Clean-Room license & format audit passed (0 violations)."
+
+      - name: Audit 0% 2D HUD Imports in Core Modules
+        run: |
+          set -euo pipefail
+          CORE_MODULES="Sources/GSDXOmni Sources/MetalEngine Sources/SpatialUI Sources/IntentAndResearch Sources/Monetization"
+          if grep -RInE '^[[:space:]]*import[[:space:]]+(UIKit|SwiftUI)\b' $CORE_MODULES; then
+            echo "::error::Zero-WIMP Firewall Violation: 2D HUD import (UIKit/SwiftUI) found in core module."
+            exit 1
+          fi
+          echo "Zero-WIMP core module audit passed (0 violations)."

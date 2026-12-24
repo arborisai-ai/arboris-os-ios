@@ -11,7 +11,8 @@ let package = Package(
         .library(name: "GSDXOmni", targets: ["GSDXOmni"]),
         .library(name: "MetalEngine", targets: ["MetalEngine"]),
         .library(name: "SpatialUI", targets: ["SpatialUI"]),
-        .library(name: "IntentAndResearch", targets: ["IntentAndResearch"])
+        .library(name: "IntentAndResearch", targets: ["IntentAndResearch"]),
+        .library(name: "Monetization", targets: ["Monetization"])
     ],
     targets: [
         .target(
@@ -35,6 +36,10 @@ let package = Package(
             name: "IntentAndResearch",
             dependencies: ["GSDXOmni", "GSDXOmniC", "MetalEngine", "SpatialUI"]
         ),
+        .target(
+            name: "Monetization",
+            dependencies: ["SpatialUI"]
+        ),
         .testTarget(
             name: "GSDXOmniTests",
             dependencies: ["GSDXOmni"]
@@ -50,6 +55,10 @@ let package = Package(
         .testTarget(
             name: "IntentAndLensTests",
             dependencies: ["IntentAndResearch", "SpatialUI", "MetalEngine", "GSDXOmni"]
+        ),
+        .testTarget(
+            name: "ReleaseIntegrationTests",
+            dependencies: ["GSDXOmni", "MetalEngine", "SpatialUI", "IntentAndResearch", "Monetization"]
         )
     ]
 )
