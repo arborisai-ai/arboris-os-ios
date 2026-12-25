@@ -61,11 +61,7 @@ public final class VoiceIntentBridge: NSObject {
     public func requestAuthorizationAndStartAsync() async {
         var speechStatus = SFSpeechRecognizer.authorizationStatus()
         if speechStatus == .notDetermined {
-            speechStatus = await withCheckedContinuation { continuation in
-                SFSpeechRecognizer.requestAuthorization { status in
-                    continuation.resume(returning: status)
-                }
-            }
+            speechStatus = await Self.requestSpeechAuthorization()
         }
         guard speechStatus == .authorized else {
             Self.logger.notice("Reconhecimento de fala não autorizado (status=\(String(describing: speechStatus), privacy: .public)). Voz desativada.")
@@ -141,14 +137,11 @@ public final class VoiceIntentBridge: NSObject {
         self.recognitionRequest = request
         tapBridge.attach(request)
 
-        let bridge = tapBridge
         if hasInstalledTap {
             inputNode.removeTap(onBus: 0)
             hasInstalledTap = false
         }
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            bridge.append(buffer)
-        }
+        Self.installAudioTap(on: inputNode, format: format, tapBridge: tapBridge)
         hasInstalledTap = true
 
         engine.prepare()
@@ -161,7 +154,43 @@ public final class VoiceIntentBridge: NSObject {
         }
 
         isListening = true
-        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+        recognitionTask = Self.startRecognitionTask(
+            using: recognizer,
+            request: request,
+            owner: self
+        )
+    }
+
+    /// Executa `SFSpeechRecognizer.requestAuthorization` fora do isolamento `@MainActor`
+    /// para evitar `_swift_task_checkIsolatedSwift` quando o TCC responde em fila background.
+    nonisolated private static func requestSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { status in
+                continuation.resume(returning: status)
+            }
+        }
+    }
+
+    /// Instala o tap de áudio fora do isolamento `@MainActor` para que o closure em Swift 6
+    /// não herde `@MainActor` e não dispare `SIGTRAP` na thread `RealtimeMessenger.mServiceQueue`.
+    nonisolated private static func installAudioTap(
+        on inputNode: AVAudioInputNode,
+        format: AVAudioFormat,
+        tapBridge: SpeechAudioTapBridge
+    ) {
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            tapBridge.append(buffer)
+        }
+    }
+
+    /// Registra `recognitionTask` fora do isolamento `@MainActor`, extraindo apenas valores `Sendable`
+    /// na fila background antes de saltar explicitamente para `@MainActor`.
+    nonisolated private static func startRecognitionTask(
+        using recognizer: SFSpeechRecognizer,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        owner: VoiceIntentBridge
+    ) -> SFSpeechRecognitionTask {
+        recognizer.recognitionTask(with: request) { [weak owner] result, error in
             let text = result?.bestTranscription.formattedString ?? ""
             let isFinal = result?.isFinal ?? false
             let hasError = (error != nil)
@@ -172,8 +201,8 @@ public final class VoiceIntentBridge: NSObject {
                 segments.map(\.confidence).reduce(0, +) / Float(segments.count)
             }
 
-            Task { @MainActor [weak self] in
-                self?.handleRecognitionUpdate(
+            Task { @MainActor [weak owner] in
+                owner?.handleRecognitionUpdate(
                     transcript: text,
                     confidence: confidence,
                     isFinal: isFinal,

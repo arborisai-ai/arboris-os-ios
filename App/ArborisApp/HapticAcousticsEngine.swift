@@ -34,16 +34,7 @@ public final class HapticAcousticsEngine {
         do {
             let hapticEngine = try CHHapticEngine()
             hapticEngine.playsHapticsOnly = true
-            hapticEngine.resetHandler = { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.restartEngine()
-                }
-            }
-            hapticEngine.stoppedHandler = { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.isEngineRunning = false
-                }
-            }
+            Self.installLifecycleHandlers(on: hapticEngine, owner: self)
             try hapticEngine.start()
             self.engine = hapticEngine
             self.isEngineRunning = true
@@ -104,6 +95,30 @@ public final class HapticAcousticsEngine {
         _ = pattern
         #endif
     }
+
+    private func markEngineStopped() {
+        isEngineRunning = false
+    }
+
+    #if canImport(CoreHaptics)
+    /// Instala callbacks de ciclo de vida do `CHHapticEngine` fora do isolamento `@MainActor`
+    /// para evitar `_swift_task_checkIsolatedSwift` na fila XPC background do CoreHaptics.
+    nonisolated private static func installLifecycleHandlers(
+        on hapticEngine: CHHapticEngine,
+        owner: HapticAcousticsEngine
+    ) {
+        hapticEngine.resetHandler = { [weak owner] in
+            Task { @MainActor [weak owner] in
+                owner?.restartEngine()
+            }
+        }
+        hapticEngine.stoppedHandler = { [weak owner] _ in
+            Task { @MainActor [weak owner] in
+                owner?.markEngineStopped()
+            }
+        }
+    }
+    #endif
 
     private func restartEngine() {
         #if canImport(CoreHaptics)

@@ -156,7 +156,8 @@ public final class SpatialSessionOrchestrator: NSObject {
         wireVoiceBridge()
     }
 
-    /// Inicia ARKit LiDAR, sincroniza StoreKit 2 e ativa captura de Voz Full-Duplex com permissões assíncronas sequenciais.
+    /// Inicia ARKit LiDAR e ativa captura de Voz Full-Duplex com permissões assíncronas sequenciais.
+    /// StoreKit 2 não é consultado automaticamente no boot para evitar popup da Conta Apple em builds sideloaded.
     public func startSession() {
         guard !isSessionActive else { return }
         isSessionActive = true
@@ -187,13 +188,15 @@ public final class SpatialSessionOrchestrator: NSObject {
             await self.voiceBridge.requestAuthorizationAndStartAsync()
             #endif
         }
-
-        #if canImport(StoreKit)
-        Task { [storeKitGate] in
-            _ = await storeKitGate.refreshEntitlementsFromStoreKit()
-        }
-        #endif
     }
+
+    #if canImport(StoreKit)
+    /// Sincronização manual de entitlements StoreKit 2 (chamada exclusivamente sob ação explícita do operador).
+    @discardableResult
+    public func refreshStoreKitEntitlementsOnUserRequest() async -> ArborisTier {
+        await storeKitGate.refreshEntitlementsFromStoreKit()
+    }
+    #endif
 
     #if canImport(ARKit)
     private func runARSession() {
