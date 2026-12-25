@@ -15,20 +15,47 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
-      - name: Verify Swift 6 Toolchain
-        run: swift --version
-      - name: Swift Package Build & Test (Zero Warnings)
-        run: swift test --enable-code-coverage -Xswiftc -warnings-as-errors
-      - name: Install XcodeGen
-        run: brew install xcodegen
-      - name: Generate Xcode Project
-        run: xcodegen generate
-      - name: Build iOS App (Generic iOS Device, Release, Zero Warnings)
-        run: >
-          xcodebuild
-          -project ArborisAIOS.xcodeproj
-          -scheme ArborisApp
-          -destination 'generic/platform=iOS'
-          -configuration Release
-          CODE_SIGNING_ALLOWED=NO
-          build
+
+      - name: Verify Swift 6 Toolchain & Run Tests (Zero Warnings)
+        run: |
+          set -euo pipefail
+          swift --version
+          swift test --enable-code-coverage -Xswiftc -warnings-as-errors
+
+      - name: Install XcodeGen & Generate Xcode Project
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build iOS App (Generic iOS Device, Release, Unsigned, Zero Warnings)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ArborisAIOS.xcodeproj \
+            -scheme ArborisApp \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -derivedDataPath build_derived \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package ArborisApp-unsigned.ipa
+        run: |
+          set -euo pipefail
+          APP_PATH="build_derived/Build/Products/Release-iphoneos/ArborisApp.app"
+          test -d "$APP_PATH"
+          rm -rf Payload ArborisApp-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r -9 ArborisApp-unsigned.ipa Payload
+          ls -lh ArborisApp-unsigned.ipa
+
+      - name: Upload ArborisApp-unsigned.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArborisApp-unsigned-ipa
+          path: ArborisApp-unsigned.ipa
+          retention-days: 14
