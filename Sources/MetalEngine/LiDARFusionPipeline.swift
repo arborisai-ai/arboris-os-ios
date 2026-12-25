@@ -1,10 +1,8 @@
 import Foundation
 import GSDXOmni
 import GSDXOmniC
-#if canImport(ARKit)
+#if os(iOS) && canImport(ARKit) && canImport(CoreVideo)
 import ARKit
-#endif
-#if canImport(CoreVideo)
 import CoreVideo
 #endif
 
@@ -326,7 +324,7 @@ public struct LiDARFusionPipeline: Sendable {
     }
 }
 
-#if canImport(ARKit) && canImport(CoreVideo)
+#if os(iOS) && canImport(ARKit) && canImport(CoreVideo)
 extension LiDARFusionPipeline {
     /// Extrai amostras reais de um `ARFrame` com `sceneDepth` (iPhone/iPad Pro LiDAR).
     public func extractSamples(from frame: ARFrame, stride step: Int = 4) throws -> (
